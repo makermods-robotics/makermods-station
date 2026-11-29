@@ -115,7 +115,13 @@ class Camera:
         self._new = asyncio.Event()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._closed = False
         self._linger: Optional[asyncio.TimerHandle] = None
+        # The capture thread leaves only the newest frame here and schedules at most one hand-over,
+        # so a busy event loop never builds a queue of frames.
+        self._slot_lock = threading.Lock()
+        self._slot: Optional[Frame] = None
+        self._handover_pending = False
         self._fps_count = 0
         self._bytes_count = 0
         self._rate_t = time.monotonic()
@@ -142,10 +148,19 @@ class Camera:
         if self._linger is not None:
             self._linger.cancel()
             self._linger = None
-        if not self.active:
+        self._stop.clear()   # a capture thread told to stop that has not yet exited keeps going
+        self._ensure_capture()
+
+    def _ensure_capture(self) -> None:
+        if not self.active and not self._closed:
             self._stop.clear()
             self._thread = threading.Thread(target=self._capture, name=f"camera-{self.cfg.id}", daemon=True)
             self._thread.start()
+
+    def _capture_exited(self, thread: threading.Thread) -> None:   # on the event loop
+        # A watcher that arrived after the stop signal but before the thread saw it.
+        if self._thread is thread and self.watchers > 0:
+            self._ensure_capture()
 
     def unwatch(self) -> None:
         self.watchers = max(0, self.watchers - 1)
@@ -158,6 +173,7 @@ class Camera:
             self._stop.set()
 
     def shutdown(self) -> None:
+        self._closed = True
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
@@ -182,7 +198,35 @@ class Camera:
         event, self._new = self._new, asyncio.Event()
         event.set()
 
+    def _handover(self) -> None:   # on the event loop
+        with self._slot_lock:
+            frame, self._slot = self._slot, None
+            self._handover_pending = False
+        if frame is not None:
+            self._publish(frame)
+
+    def _offer(self, frame: Frame) -> None:   # on the capture thread
+        with self._slot_lock:
+            self._slot = frame
+            schedule = not self._handover_pending
+            self._handover_pending = True
+        if schedule:
+            try:
+                self.loop.call_soon_threadsafe(self._handover)
+            except RuntimeError:   # the event loop is closed
+                with self._slot_lock:
+                    self._handover_pending = False
+
     def _capture(self) -> None:
+        try:
+            self._capture_loop()
+        finally:
+            try:
+                self.loop.call_soon_threadsafe(self._capture_exited, threading.current_thread())
+            except RuntimeError:   # the event loop is closed
+                pass
+
+    def _capture_loop(self) -> None:
         log.info("camera %s: starting", self.cfg.id)
         self.latest = None
         while not self._stop.is_set():
@@ -197,7 +241,7 @@ class Camera:
                         continue
                     self._seq += 1
                     self._count(len(data))
-                    self.loop.call_soon_threadsafe(self._publish, Frame(self._seq, time.time(), data))
+                    self._offer(Frame(self._seq, time.time(), data))
             except Exception as e:
                 self.error = str(e)
                 log.warning("camera %s: %s", self.cfg.id, e)
