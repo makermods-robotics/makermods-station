@@ -701,7 +701,7 @@ class Worker:
         lim = self.cfg.limits
         try:
             plan = make_plan(traj, self.names, self.robot.limits, s.q, speed, loops, lim.max_speed,
-                             math.radians(lim.max_joint_speed_deg_s))
+                             math.radians(lim.max_joint_speed_deg_s), 1.0 / self.cfg.loop_hz)
         except (TrajectoryError, TypeError, ValueError) as e:
             raise CommandFailed(422, str(e)) from None
         speed = plan.speed

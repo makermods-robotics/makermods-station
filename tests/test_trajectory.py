@@ -3,13 +3,19 @@ import math
 import pytest
 
 from makermods_station.trajectory import (DEFAULT_NAME, Recorder, Trajectory, TrajectoryError, TrajectoryStore,
-                                          default_trajectory, make_plan)
+                                          default_trajectory)
+from makermods_station.trajectory import make_plan as _make_plan
 
 from conftest import short_trajectory
 
 NAMES = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll", "gripper"]
 LIMITS = [(-2.7, 2.7), (-3.0, -0.05), (0.05, 4.1), (-1.1, 1.8), (-1.7, 1.3), (-2.6, 2.6), (-1.6, -0.04)]
 REST = [0.0, -0.05, 0.05, 0.0, 0.0, 0.0, -0.04]
+COMMAND_PERIOD = 0.01   # the worker's 100 Hz loop
+
+
+def make_plan(*args, **kwargs):
+    return _make_plan(*args, command_period=COMMAND_PERIOD, **kwargs)
 
 
 def test_linear_interpolation_and_clamping():
@@ -108,11 +114,13 @@ def test_a_fast_reversal_between_samples_is_caught():
 def test_a_step_at_the_wrap_is_not_seamless():
     t = [k * 0.01 for k in range(101)]
     base = math.radians(30)
-    end_step = math.radians(0.9)        # under the old 1 deg tolerance, but 90 deg/s across one period
+    end_step = math.radians(0.9)        # under the 1 deg tolerance, but 90 deg/s across one command interval
     q = [[base + end_step * k / 100] for k in range(101)]
     tr = Trajectory(name="wrap", joints=["elbow_flex"], t=t, q=q)
     assert not make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, math.radians(60)).seamless
-    assert make_plan(tr, NAMES, LIMITS, REST, 0.5, 1, 1.5, math.radians(60)).seamless   # 45 deg/s: fine
+    # The wrap is one command interval at any playback speed: a slower speed does not make it slower.
+    assert not make_plan(tr, NAMES, LIMITS, REST, 0.5, 1, 1.5, math.radians(60)).seamless
+    assert make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, math.radians(100)).seamless   # 90.9 deg/s
     closed = Trajectory(name="c", joints=["elbow_flex"], t=t, q=[[base] for _ in t])
     assert make_plan(closed, NAMES, LIMITS, REST, 1.0, 1, 1.5, math.radians(60)).seamless
 
@@ -133,3 +141,20 @@ def test_unknown_joints_are_refused_by_column():
     tr = Trajectory(name="a", joints=["wrist_roll", "elbow_flex"], t=[0, 1], q=[[0.0, 0.5], [0.1, 9.0]])
     with pytest.raises(TrajectoryError, match="elbow_flex leaves its limits"):
         make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, 100.0)
+
+
+def test_clipped_samples_are_what_playback_interpolates():
+    """A segment starting past a limit is clipped there: playback must follow the clipped samples,
+    whose slope is what make_plan checked, not the raw ones (which cross the limit much faster)."""
+    lo = LIMITS[2][0]
+    tr = Trajectory(name="clip", joints=["elbow_flex"], t=[0.0, 1.0, 2.0],
+                    q=[[lo - math.radians(9)], [lo + math.radians(5)], [lo - math.radians(9)]])
+    limit = math.radians(6)
+    plan = make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, limit)   # clipped: 5 deg/s
+    worst, prev = 0.0, plan.pose(0.0)[2]
+    for k in range(1, 201):
+        q = plan.pose(k * COMMAND_PERIOD)[2]
+        worst = max(worst, abs(q - prev) / COMMAND_PERIOD)
+        prev = q
+    assert worst <= limit * 1.0001, math.degrees(worst)
+    assert plan.traj.q[0][0] == lo

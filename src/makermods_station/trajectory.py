@@ -236,7 +236,8 @@ class Recorder:
 
 @dataclass
 class Plan:
-    """A trajectory mapped onto the robot's joints for one run."""
+    """A trajectory mapped onto the robot's joints for one run. ``traj`` holds the samples clipped to
+    the joint limits, so playback interpolates exactly the waypoints make_plan checked."""
     traj: Trajectory
     index: list[int]            # robot joint index of each trajectory joint
     hold: list[float]           # full-length pose; joints outside the trajectory keep these values
@@ -266,13 +267,16 @@ MAX_LOOPS = 1_000_000_000
 
 
 def make_plan(traj: Trajectory, joint_names: list[str], limits: list[tuple[float, float]], start: list[float],
-              speed: float, loops: Optional[int], max_speed: float, max_joint_speed: float) -> Plan:
+              speed: float, loops: Optional[int], max_speed: float, max_joint_speed: float,
+              command_period: float) -> Plan:
     """Check a trajectory against the robot and the station limits; TrajectoryError says why not.
 
-    Every segment between consecutive samples, as commanded (clipped to the limits) and scaled by
-    ``speed``, must stay under ``max_joint_speed``. The end loops straight back to the start only
-    when that step is under SEAMLESS_DEG and also under the speed limit over one sample period;
-    otherwise the arm moves back to the start at the approach speed between loops."""
+    The samples are clipped to the limits first and playback interpolates those, so every segment
+    between consecutive clipped samples, scaled by ``speed``, must stay under ``max_joint_speed``.
+    The end loops straight back to the start only when that step is under SEAMLESS_DEG and, taken
+    within one worker command interval (``command_period``, s) together with the neighbouring
+    segments, also under the speed limit; otherwise the arm moves back to the start at the approach
+    speed between loops."""
     if not (isinstance(speed, (int, float)) and not isinstance(speed, bool) and math.isfinite(speed)
             and 0 < speed <= max_speed):
         raise TrajectoryError(f"speed must be in (0, {max_speed:g}]")
@@ -311,9 +315,15 @@ def make_plan(traj: Trajectory, joint_names: list[str], limits: list[tuple[float
         raise TrajectoryError(f"{traj.joints[c]} would reach {math.degrees(peak * speed):.0f} deg/s at speed {speed:g} "
                               f"(t = {t[i]:.3f} s), above the {math.degrees(max_joint_speed):.0f} deg/s limit; "
                               f"use speed <= {max_joint_speed / peak:.2f}")
-    # The wrap from the last sample to the first, taken within one sample period.
-    period = min(t[1] - t[0], t[-1] - t[-2])
-    steps = [abs(col[0] - col[-1]) for col in cols]
-    seamless = all(d <= math.radians(SEAMLESS_DEG) and d / period * speed <= max_joint_speed for d in steps)
-    return Plan(traj=traj, index=index, hold=list(start), speed=float(speed), loops=loops, limits=list(limits),
+    # The wrap from the last sample to the first lands within one command interval, next to the
+    # end of the last segment and the start of the first.
+    seamless = True
+    for col in cols:
+        d = abs(col[0] - col[-1])
+        edges = max(abs(col[-1] - col[-2]) / (t[-1] - t[-2]), abs(col[1] - col[0]) / (t[1] - t[0])) * speed
+        if d > math.radians(SEAMLESS_DEG) or d / command_period + edges > max_joint_speed:
+            seamless = False
+    clipped = Trajectory(name=traj.name, joints=list(traj.joints), t=list(t), q=[list(row) for row in zip(*cols)],
+                         source=traj.source, created=traj.created)
+    return Plan(traj=clipped, index=index, hold=list(start), speed=float(speed), loops=loops, limits=list(limits),
                 seamless=seamless)
