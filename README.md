@@ -51,7 +51,7 @@ git clone https://github.com/makermods-robotics/makermods-station ~/makermods-st
 git clone https://github.com/makermods-robotics/maker-arm-sdk ~/maker-arm-sdk
 cd ~/makermods-station
 python3 -m venv .venv
-.venv/bin/pip install -e ~/maker-arm-sdk -e '.[dev]'
+.venv/bin/pip install -e ~/maker-arm-sdk -e '.[daemon,dev]'
 cp station.example.yaml station.yaml          # set the adapter serial and camera paths
 ```
 
@@ -79,7 +79,9 @@ journalctl --user -u makermods-station -f
 
 ## CLI
 
-Install the package on any computer (`pip install -e .` in a checkout) and point it at the station
+The CLI needs only this package, not the SDK: on any computer,
+`pip install git+https://github.com/makermods-robotics/makermods-station` (or `pip install -e .` in
+a checkout). Point it at the station
 with `--host` or `MM_HOST` (`host`, `host:port` or a URL; port 8700 by default). `MM_TOKEN` or
 `--token` when the station has a token. Every command takes `--json`.
 

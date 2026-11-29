@@ -8,15 +8,11 @@ version = "0.1.0"
 description = "Station daemon for a robot arm: joint state, cameras, trajectory runs and recordings over HTTP"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-  "maker-arm",
-  "fastapi>=0.110",
-  "uvicorn>=0.29",
-  "websockets>=13",
-  "pyyaml",
-]
+dependencies = ["websockets>=13", "pyyaml"]   # enough for the mm CLI and StationClient
 
 [project.optional-dependencies]
+# The daemon; maker-arm comes from a checkout of maker-arm-sdk (pip install -e ../maker-arm-sdk).
+daemon = ["maker-arm", "fastapi>=0.110", "uvicorn>=0.29"]
 dev = ["pytest", "httpx"]
 
 [project.scripts]
