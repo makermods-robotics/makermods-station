@@ -120,8 +120,6 @@ def cmd_stream(c: StationClient, a) -> int:
             sys.stdout.flush()
     except KeyboardInterrupt:
         pass
-    except BrokenPipeError:   # e.g. piped into head
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     return 0
 
 
@@ -341,6 +339,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
+    except BrokenPipeError:   # output piped into head and the like
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
 
 
 if __name__ == "__main__":

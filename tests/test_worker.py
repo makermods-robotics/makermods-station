@@ -155,3 +155,13 @@ def test_stall_needs_persistence_and_skips_excluded_joints():
     assert watch.update(1.0, _sample(vel=0.5)) is None
     assert watch.update(2.0, _sample(tau=0.1)) is None        # not pushing
     assert watch.update(3.0, _sample(tau=0.1)) is None
+
+
+def test_shutdown_brings_a_run_to_rest_first(driver):
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    with driver.lock:
+        driver.worker.request_shutdown()
+    driver.until(lambda w: w.done, timeout=20)
+    assert driver.worker.last_run["stop_reason"] == "daemon shutdown"
+    assert driver.worker.last_run["result"] == "rest"

@@ -30,7 +30,8 @@ stall:
   persistence_s: 0.5
   exclude: [gripper]
 
-# Cameras by USB port (the two KD-USB cameras have identical by-id names).
+# Cameras by USB port (the two KD-USB cameras have identical by-id names). On this rig the port-4
+# camera is on the Maker Arm's gripper; the port-2 camera sees both arms, the Maker Arm on the right.
 cameras:
   - id: wrist
     name: Maker Arm wrist

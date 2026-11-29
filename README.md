@@ -182,3 +182,7 @@ point staying above its rest height. The gripper holds.
 
 Tests cover the run state machine, stop rules, 409s, recording and playback, the WebSocket stream,
 MJPEG and the client, all against the SDK's simulated motors.
+
+Tested on a Maker Arm v2 on a Jetson Orin (2026-11-29): read-only idle, the default trajectory at
+speed 0.5, stop from the CLI, the temperature stop (limit lowered for the test), a stop on daemon
+shutdown, and recording plus playback.

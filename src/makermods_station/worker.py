@@ -150,6 +150,7 @@ class Worker:
         self._steps = 0
         self._ticks0 = 0
         self._rate_t = time.monotonic()
+        self._torque_at_window_start = False
         self._log_period = 1.0 / cfg.log_hz
         self._read_period = 1.0 / cfg.idle_hz
         self._next_read = 0.0
@@ -264,7 +265,10 @@ class Worker:
         dt = now - self._rate_t
         ticks = self.robot.ticks
         gap = self.robot.tick_gap_max()
-        if self.connected and self.robot.torque_on:
+        torque = self.connected and self.robot.torque_on
+        whole_window = torque and self._torque_at_window_start   # torque on for the whole window
+        self._torque_at_window_start = torque
+        if torque:
             self.loop_hz = (ticks - self._ticks0) / dt
             self.gap_ms = gap * 1e3
         else:
@@ -272,7 +276,7 @@ class Worker:
             self.gap_ms = 0.0
         self.worker_hz = self._steps / dt
         self._ticks0, self._reads, self._steps, self._rate_t = ticks, 0, 0, now
-        if self.run is not None and self.run.phase in ("approach", "playing"):
+        if self.run is not None and whole_window and self.run.phase in ("approach", "playing"):
             self.run.log.rate(self.loop_hz, gap)
 
     # ── runs ──
