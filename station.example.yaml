@@ -1,8 +1,8 @@
 # makermods-station configuration. Copy to station.yaml and adjust.
 station:
-  host: 0.0.0.0              # LAN and tailnet
+  host: 127.0.0.1            # 0.0.0.0 for LAN and tailnet: then a token is required
   port: 8700
-  token: null                # set a string to require "Authorization: Bearer <token>" (or ?token=)
+  token: null                # "Authorization: Bearer <token>"; or token_file: a file holding it
   data_dir: ~/.local/share/makermods-station   # runs/ and trajectories/
   loop_hz: 100               # worker loop: trajectory feed, stop checks, state publish
   idle_hz: 100               # torque-off reads; a 7-motor read takes ~11 ms, so ~85 Hz in practice
@@ -11,7 +11,7 @@ station:
 robot:
   type: maker_arm
   profile: maker_arm_v2      # Maker Arm v2 (RS10P on J2/J3)
-  backend: gs_usb            # mock: simulated motors
+  backend: gs_usb            # mock (the default without a config file): simulated motors
   port: gs_usb:0027002E4146570520313238
 
 limits:

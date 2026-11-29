@@ -99,6 +99,10 @@ class StationClient:
     def run(self, trajectory: str = "default", loops: Optional[int] = None, speed: float = 1.0) -> dict:
         return self._post("/v1/run", {"trajectory": trajectory, "loops": loops, "speed": speed})
 
+    def ticket(self) -> dict:
+        """A short-lived ``?ticket=`` credential for stream, MJPEG and snapshot URLs (browsers)."""
+        return self._post("/v1/tickets")
+
     def stop(self) -> dict:
         return self._post("/v1/stop")
 

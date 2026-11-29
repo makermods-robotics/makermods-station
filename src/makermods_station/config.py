@@ -1,7 +1,9 @@
-"""Station configuration (YAML), with defaults for everything but the robot's address."""
+"""Station configuration (YAML). Without a file the station runs simulated motors on loopback;
+real hardware and listening beyond loopback both need a file that says so."""
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,7 +30,7 @@ class CameraConfig:
 class RobotConfig:
     type: str = "maker_arm"
     profile: str = "maker_arm_v2"
-    backend: str = "gs_usb"      # gs_usb | socketcan | slcan | mock (simulated motors)
+    backend: str = "mock"        # mock (simulated motors) | gs_usb | socketcan | slcan
     port: Optional[str] = None   # gs_usb:<serial> or a serial device
     channel: Optional[str] = None  # socketcan interface
 
@@ -55,9 +57,10 @@ class LimitsConfig:
 
 @dataclass
 class StationConfig:
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"      # anything but loopback needs a token
     port: int = 8700
     token: Optional[str] = None
+    token_file: Optional[Path] = None   # the token in a file instead (first line)
     data_dir: Path = Path("~/.local/share/makermods-station")
     runtime_dir: Optional[Path] = None
     loop_hz: float = 100.0       # worker loop: trajectory feed, checks, state publish
@@ -105,8 +108,17 @@ def _section(cls, data, where: str):
     return cls(**data)
 
 
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def load(path: Optional[str | Path] = None) -> StationConfig:
-    """Read a station YAML file (None: all defaults, mock robot)."""
+    """Read a station YAML file (None: all defaults: simulated motors, loopback only)."""
     raw: dict = {}
     if path is not None:
         path = Path(path).expanduser().resolve()
@@ -144,4 +156,18 @@ def load(path: Optional[str | Path] = None) -> StationConfig:
         raise ConfigError("station.log_hz must be in [1, loop_hz]")
     if not 0 < cfg.limits.max_speed <= 3:
         raise ConfigError("limits.max_speed must be in (0, 3]")
+    if cfg.token_file is not None:
+        if cfg.token:
+            raise ConfigError("set station.token or station.token_file, not both")
+        tf = (base / Path(str(cfg.token_file)).expanduser()).resolve()
+        try:
+            cfg.token = (tf.read_text().splitlines() or [""])[0].strip()
+        except OSError as e:
+            raise ConfigError(f"station.token_file: cannot read {tf}: {e}") from e
+        cfg.token_file = tf
+    if cfg.token is not None and not str(cfg.token).strip():
+        cfg.token = None
+    if not is_loopback(cfg.host) and not cfg.token:
+        raise ConfigError(f"station.host {cfg.host!r} is reachable from other machines: set station.token "
+                          "(or station.token_file), or use 127.0.0.1")
     return cfg

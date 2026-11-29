@@ -55,6 +55,10 @@ python3 -m venv .venv
 cp station.example.yaml station.yaml          # set the adapter serial and camera paths
 ```
 
+Without `--config` the daemon runs simulated motors and listens on 127.0.0.1 only. Real hardware
+needs a config file with `robot.backend` set; listening beyond loopback (`station.host: 0.0.0.0`
+for the LAN or tailnet) needs `station.token` or `station.token_file`.
+
 The gs_usb adapter needs libusb and the udev rule from the SDK's README. List adapters and cameras
 with `maker-arm ports`. Cameras are named by USB path (`/dev/v4l/by-path/...`), which stays the
 same while a camera stays in the same port.
@@ -75,7 +79,7 @@ systemctl --user start makermods-station      # `enable` to start it at boot
 journalctl --user -u makermods-station -f
 ```
 
-`robot.backend: mock` runs the daemon against simulated motors.
+`robot.backend: mock` (the default) runs the daemon against simulated motors.
 
 ## CLI
 
@@ -137,6 +141,7 @@ fit the present state gets **409** with the reason in `detail`; bad parameters g
 | POST | `/v1/record/stop` | saves `trajectories/<name>.json` |
 | POST | `/v1/faults/clear` | torque off only |
 | POST | `/v1/connect` | retry connecting (offline only) |
+| POST | `/v1/tickets` | a 60 s `?ticket=` for the stream, MJPEG and snapshot URLs |
 | GET, DELETE | `/v1/trajectories`, `/v1/trajectories/{name}` | `default` is built in |
 | GET | `/v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}.csv` | summaries and logs |
 | GET | `/v1/robot/urdf`, `/v1/robot/meshes/{file}` | the model; mesh paths in the URDF are relative (`meshes/...`) |
@@ -145,8 +150,10 @@ fit the present state gets **409** with the reason in `detail`; bad parameters g
 | GET | `/v1/cameras/{id}/snapshot.jpg` | one frame |
 | WS | `/v1/stream?rate=30` | `joints` `{t, seq, q, dq, tau}` at `rate` Hz (max 100), `telemetry` `{temp, faults, loop_hz}` at 1 Hz, `status` on every change |
 
-With `station.token` set, send `Authorization: Bearer <token>`, or `?token=` where headers are not
-possible (an `<img>` tag, a browser WebSocket).
+With a token, send `Authorization: Bearer <token>`. Where headers are not possible (an `<img>`
+tag, a browser WebSocket) get a ticket from `POST /v1/tickets` and add `?ticket=` to the stream,
+MJPEG or snapshot URL; the token never goes into a URL. The page at `/` takes the token in its
+fragment: `http://host:8700/#token=...`.
 
 ## Trajectories
 

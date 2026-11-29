@@ -171,9 +171,28 @@ def test_urdf_and_meshes(stack):
     assert stack.get("/v1/robot/meshes/..%2F..%2Fsecret").status_code == 404
 
 
-def test_token(cfg, robot, store):
+def test_token_header_and_tickets(cfg, robot, store):
     cfg.token = "s3cret"
+    auth = {"Authorization": "Bearer s3cret"}
     with TestClient(create_app(cfg)) as client:
         assert client.get("/v1/status").status_code == 401
-        assert client.get("/v1/status", headers={"Authorization": "Bearer s3cret"}).status_code == 200
-        assert client.get("/v1/status?token=s3cret").status_code == 200
+        assert client.get("/v1/status", headers=auth).status_code == 200
+        assert client.get("/v1/status?token=s3cret").status_code == 401           # never in a URL
+        assert client.post("/v1/tickets").status_code == 401
+        ticket = client.post("/v1/tickets", headers=auth).json()["ticket"]
+        assert client.get(f"/v1/cameras/test/snapshot.jpg?ticket={ticket}").status_code == 200
+        assert client.get(f"/v1/status?ticket={ticket}").status_code == 401        # streams and cameras only
+        assert client.get("/v1/cameras/test/snapshot.jpg?ticket=forged").status_code == 401
+
+
+def test_config_defaults_are_simulated_and_loopback(tmp_path):
+    from makermods_station import config as config_mod
+    c = config_mod.load(None)
+    assert c.robot.backend == "mock" and c.host == "127.0.0.1" and c.token is None
+    f = tmp_path / "s.yaml"
+    f.write_text("station: {host: 0.0.0.0}\n")
+    with pytest.raises(config_mod.ConfigError, match="token"):
+        config_mod.load(f)
+    (tmp_path / "tok").write_text("abc123\n")
+    f.write_text("station: {host: 0.0.0.0, token_file: tok}\n")
+    assert config_mod.load(f).token == "abc123"

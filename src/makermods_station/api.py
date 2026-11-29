@@ -1,15 +1,21 @@
 """HTTP + WebSocket API (FastAPI). Stateless toward the robot: every command goes to the arm
-worker, every reading comes from it. Also serves the cameras, trajectories, run logs and URDF."""
+worker, every reading comes from it. Also serves the cameras, trajectories, run logs and URDF.
+
+With a token, requests carry ``Authorization: Bearer <token>``. Where a browser cannot send headers
+(a WebSocket, an ``<img>``), POST /v1/tickets gives a short-lived ``?ticket=`` for the stream,
+MJPEG and snapshot URLs, so the token itself never goes into a URL."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -32,6 +38,7 @@ log = logging.getLogger("makermods_station.api")
 MAX_STREAM_HZ = 100
 TELEMETRY_PERIOD = 1.0
 BOUNDARY = "frame"
+TICKET_TTL_S = 60.0
 
 
 class RunBody(BaseModel):
@@ -87,6 +94,7 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
     feed = Feed()
     worker = AsyncClient(cfg.socket_path, feed.push)
     cameras = CameraHub(cfg.cameras)
+    tickets: dict[str, float] = {}
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -103,11 +111,30 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
     counters = {"streams": 0, "mjpeg": 0}
     app.state.feed, app.state.worker, app.state.cameras = feed, worker, cameras
 
+    def bearer_ok(header: Optional[str]) -> bool:
+        if not cfg.token:
+            return True
+        given = header[7:].strip() if header and header.lower().startswith("bearer ") else ""
+        return hmac.compare_digest(given.encode(), cfg.token.encode())
+
+    def ticket_ok(ticket: Optional[str]) -> bool:
+        now = time.monotonic()
+        for t, expires in list(tickets.items()):
+            if expires < now:
+                del tickets[t]
+        return bool(ticket) and ticket in tickets
+
     def check_token(request: Request) -> None:
-        if cfg.token and _token(request.headers.get("authorization"), request.query_params.get("token")) != cfg.token:
+        if not bearer_ok(request.headers.get("authorization")):
             raise HTTPException(401, "missing or wrong token", headers={"WWW-Authenticate": "Bearer"})
 
+    def check_token_or_ticket(request: Request) -> None:
+        if not bearer_ok(request.headers.get("authorization")) and not ticket_ok(request.query_params.get("ticket")):
+            raise HTTPException(401, "missing or wrong token (or expired ticket)",
+                                headers={"WWW-Authenticate": "Bearer"})
+
     auth = [Depends(check_token)]
+    stream_auth = [Depends(check_token_or_ticket)]
 
     async def command(cmd: str, args: Optional[dict] = None, timeout: float = 10.0):
         try:
@@ -122,7 +149,7 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
     # ── pages ──
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index() -> str:
-        cams = "".join(f'<figure><img src="/v1/cameras/{c.id}/mjpeg" width="320"><figcaption>{c.id}</figcaption>'
+        cams = "".join(f'<figure><img data-src="/v1/cameras/{c.id}/mjpeg" width="320"><figcaption>{c.id}</figcaption>'
                        f"</figure>" for c in cfg.cameras)
         return _INDEX.replace("{cams}", cams).replace("{version}", __version__)
 
@@ -149,6 +176,13 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
              "cmd": s["cmd"][i], "fault": s["faults"][i]} for i, n in enumerate(names)]}
 
     # ── commands ──
+    @app.post("/v1/tickets", dependencies=auth)
+    async def ticket() -> dict:
+        """A short-lived credential for ?ticket= on the stream, MJPEG and snapshot URLs."""
+        t = secrets.token_urlsafe(24)
+        tickets[t] = time.monotonic() + TICKET_TTL_S
+        return {"ticket": t, "expires_in": TICKET_TTL_S}
+
     @app.post("/v1/run", dependencies=auth)
     async def run(body: RunBody) -> dict:
         return await command("run", body.model_dump())
@@ -271,7 +305,7 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
             raise HTTPException(404, f"no camera {cam_id!r} (configured: {[c.id for c in cfg.cameras]})")
         return cam
 
-    @app.get("/v1/cameras/{cam_id}/snapshot.jpg", dependencies=auth)
+    @app.get("/v1/cameras/{cam_id}/snapshot.jpg", dependencies=stream_auth)
     async def snapshot(cam_id: str) -> Response:
         cam = camera(cam_id)
         cam.watch()
@@ -284,7 +318,7 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
             raise HTTPException(503, f"camera {cam_id!r} gave no frame" + (f": {cam.error}" if cam.error else ""))
         return Response(frame.data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    @app.get("/v1/cameras/{cam_id}/mjpeg", dependencies=auth)
+    @app.get("/v1/cameras/{cam_id}/mjpeg", dependencies=stream_auth)
     async def mjpeg(cam_id: str, request: Request,
                     fps: Optional[float] = Query(None, gt=0, description="send at most this many frames/s")
                     ) -> StreamingResponse:
@@ -315,8 +349,8 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
     # ── live stream ──
     @app.websocket("/v1/stream")
     async def stream(ws: WebSocket, rate: float = Query(30.0)) -> None:
-        if cfg.token and _token(ws.headers.get("authorization"), ws.query_params.get("token")) != cfg.token:
-            await ws.close(code=4401, reason="missing or wrong token")
+        if not bearer_ok(ws.headers.get("authorization")) and not ticket_ok(ws.query_params.get("ticket")):
+            await ws.close(code=4401, reason="missing or wrong token (or expired ticket)")
             return
         if not 0 < rate <= MAX_STREAM_HZ:
             await ws.close(code=4400, reason=f"rate must be in (0, {MAX_STREAM_HZ}]")
@@ -389,12 +423,6 @@ async def _drain(ws: WebSocket) -> None:
         return
 
 
-def _token(header: Optional[str], query: Optional[str]) -> Optional[str]:
-    if header and header.lower().startswith("bearer "):
-        return header[7:].strip()
-    return query
-
-
 _INDEX = """<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>makermods-station</title>
@@ -409,14 +437,26 @@ or <a href="/v1/status">/v1/status</a>.</p>
 {cams}
 <pre id="s">connecting…</pre>
 <script>
-const proto = location.protocol === "https:" ? "wss" : "ws";
-const ws = new WebSocket(`${proto}://${location.host}/v1/stream?rate=10${location.search.replace("?", "&")}`);
-let status = {}, joints = {};
-ws.onmessage = (e) => { const m = JSON.parse(e.data);
-  if (m.type === "status") status = m; else if (m.type === "joints") joints = m;
-  document.getElementById("s").textContent = JSON.stringify({state: status.state, phase: status.phase,
-    loop_hz: status.loop_hz, fault: status.fault, run: status.run,
-    q_deg: (joints.q || []).map(v => v === null ? null : +(v * 57.2958).toFixed(1))}, null, 1); };
+// With a station token, open this page as /#token=<token>: the fragment never leaves the browser;
+// the page trades it for a short-lived ticket for the stream and camera URLs.
+(async () => {
+  const token = new URLSearchParams(location.hash.slice(1)).get("token");
+  let q = "";
+  if (token) {
+    const r = await fetch("/v1/tickets", {method: "POST", headers: {Authorization: `Bearer ${token}`}});
+    if (!r.ok) { document.getElementById("s").textContent = `token refused (${r.status})`; return; }
+    q = `ticket=${encodeURIComponent((await r.json()).ticket)}`;
+  }
+  document.querySelectorAll("img[data-src]").forEach(img => { img.src = img.dataset.src + (q ? `?${q}` : ""); });
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/v1/stream?rate=10${q ? `&${q}` : ""}`);
+  let status = {}, joints = {};
+  ws.onmessage = (e) => { const m = JSON.parse(e.data);
+    if (m.type === "status") status = m; else if (m.type === "joints") joints = m;
+    document.getElementById("s").textContent = JSON.stringify({state: status.state, phase: status.phase,
+      torque: status.torque, loop_hz: status.loop_hz, fault: status.fault, run: status.run,
+      q_deg: (joints.q || []).map(v => v === null ? null : +(v * 57.2958).toFixed(1))}, null, 1); };
+})();
 </script></body></html>
 """
 
