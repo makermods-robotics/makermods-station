@@ -30,9 +30,10 @@ def test_times_are_shifted_to_zero_and_must_increase():
 
 def test_default_is_seamless_slow_and_inside_v2_limits(robot):
     tr = default_trajectory()
-    assert tr.seamless and tr.duration == pytest.approx(8.0)
+    assert tr.duration == pytest.approx(8.0)
     assert max(tr.peak_speed()) < math.radians(30)
-    make_plan(tr, robot.joint_names, robot.limits, REST, 1.0, 3, 1.5, math.radians(90))
+    plan = make_plan(tr, robot.joint_names, robot.limits, REST, 1.0, 3, 1.5, math.radians(90))
+    assert plan.seamless
 
 
 def test_plan_holds_joints_outside_the_trajectory_and_scales_time():
@@ -87,3 +88,48 @@ def test_recorder_skips_incomplete_samples():
     rec.add(rec.started + 0.02, [0.2, 0.2])
     tr = rec.finish()
     assert len(tr.t) == 2 and rec.gaps == 1
+
+
+def test_duplicate_joints_are_refused():
+    with pytest.raises(TrajectoryError, match="more than once"):
+        Trajectory(name="a", joints=["elbow_flex", "elbow_flex"], t=[0, 1], q=[[0.5, 0.5], [0.6, 3.0]])
+
+
+def test_a_fast_reversal_between_samples_is_caught():
+    # +3 deg and back within 20 ms: 300 deg/s, invisible to a 50 ms averaging window.
+    t = [k * 0.01 for k in range(11)]
+    q = [[math.radians(30)] for _ in t]
+    q[5] = [math.radians(33)]
+    tr = Trajectory(name="spike", joints=["elbow_flex"], t=t, q=q)
+    with pytest.raises(TrajectoryError, match="deg/s"):
+        make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, math.radians(90))
+
+
+def test_a_step_at_the_wrap_is_not_seamless():
+    t = [k * 0.01 for k in range(101)]
+    base = math.radians(30)
+    end_step = math.radians(0.9)        # under the old 1 deg tolerance, but 90 deg/s across one period
+    q = [[base + end_step * k / 100] for k in range(101)]
+    tr = Trajectory(name="wrap", joints=["elbow_flex"], t=t, q=q)
+    assert not make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, math.radians(60)).seamless
+    assert make_plan(tr, NAMES, LIMITS, REST, 0.5, 1, 1.5, math.radians(60)).seamless   # 45 deg/s: fine
+    closed = Trajectory(name="c", joints=["elbow_flex"], t=t, q=[[base] for _ in t])
+    assert make_plan(closed, NAMES, LIMITS, REST, 1.0, 1, 1.5, math.radians(60)).seamless
+
+
+def test_overflowing_durations_are_refused_before_a_run():
+    with pytest.raises(TrajectoryError, match="at most"):
+        Trajectory(name="a", joints=["x"], t=[0.0, 1e308, 1.7e308], q=[[0], [0], [0]])
+    with pytest.raises(TrajectoryError):
+        Trajectory(name="a", joints=["x"], t=[-1e308, 1e308], q=[[0], [0]])
+    with pytest.raises(TrajectoryError, match="duration"):
+        make_plan(short_trajectory(), NAMES, LIMITS, REST, 1e-320, 1, 1.5, math.radians(90))
+    with pytest.raises(TrajectoryError, match="loops"):
+        make_plan(short_trajectory(), NAMES, LIMITS, REST, 1.0, 10 ** 30, 1.5, math.radians(90))
+
+
+def test_unknown_joints_are_refused_by_column():
+    # The check uses each joint's own column (not the first column of its name).
+    tr = Trajectory(name="a", joints=["wrist_roll", "elbow_flex"], t=[0, 1], q=[[0.0, 0.5], [0.1, 9.0]])
+    with pytest.raises(TrajectoryError, match="elbow_flex leaves its limits"):
+        make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, 100.0)

@@ -20,8 +20,10 @@ from typing import Optional
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 DEFAULT_NAME = "default"
-SEAMLESS_DEG = 1.0   # a trajectory whose end is this close to its start loops without a transition
+SEAMLESS_DEG = 1.0   # an end this close to the start may loop without a transition (if the step is slow enough)
 LIMIT_GRACE_DEG = 10.0  # samples this far past a joint limit are clipped to it (the rest pose sits just outside)
+MAX_DURATION_S = 3600.0   # one pass of a trajectory
+MAX_SAMPLES = 1_000_000
 
 
 class TrajectoryError(ValueError):
@@ -47,6 +49,11 @@ class Trajectory:
     def __post_init__(self):
         if not self.joints:
             raise TrajectoryError("a trajectory needs at least one joint")
+        dupes = sorted({j for j in self.joints if self.joints.count(j) > 1})
+        if dupes:
+            raise TrajectoryError(f"joints named more than once: {dupes}")
+        if len(self.t) > MAX_SAMPLES:
+            raise TrajectoryError(f"a trajectory has at most {MAX_SAMPLES} samples")
         if len(self.t) < 2 or len(self.t) != len(self.q):
             raise TrajectoryError("a trajectory needs at least two samples, one time per sample")
         if any(len(row) != len(self.joints) for row in self.q):
@@ -58,16 +65,14 @@ class Trajectory:
         if self.t[0] != 0.0:
             t0 = self.t[0]
             self.t = [v - t0 for v in self.t]
+        if not (math.isfinite(self.t[-1]) and self.t[-1] <= MAX_DURATION_S):
+            raise TrajectoryError(f"a trajectory lasts at most {MAX_DURATION_S:g} s")
+        if any(b <= a for a, b in zip(self.t, self.t[1:])):
+            raise TrajectoryError("sample times must increase (too close together to tell apart)")
 
     @property
     def duration(self) -> float:
         return self.t[-1]
-
-    @property
-    def seamless(self) -> bool:
-        """Does the end meet the start, so loops follow each other without a transition?"""
-        tol = math.radians(SEAMLESS_DEG)
-        return all(abs(a - b) <= tol for a, b in zip(self.q[0], self.q[-1]))
 
     def sample(self, t: float) -> list[float]:
         """Linear interpolation at ``t`` seconds (clamped to the trajectory)."""
@@ -80,18 +85,13 @@ class Trajectory:
         a = (t - t0) / (t1 - t0)
         return [x + (y - x) * a for x, y in zip(self.q[k - 1], self.q[k])]
 
-    def peak_speed(self, window: float = 0.05) -> list[float]:
-        """Per-joint peak speed (rad/s) at speed 1, over ``window``-second spans (ignores sample jitter)."""
+    def peak_speed(self) -> list[float]:
+        """Per-joint peak speed (rad/s) at speed 1: the fastest segment between consecutive samples."""
         peaks = [0.0] * len(self.joints)
-        j = 0
-        for i in range(len(self.t)):
-            while j < len(self.t) - 1 and self.t[j] - self.t[i] < window:
-                j += 1
-            dt = self.t[j] - self.t[i]
-            if dt <= 0:
-                break
+        for i in range(len(self.t) - 1):
+            dt = self.t[i + 1] - self.t[i]
             for k in range(len(self.joints)):
-                peaks[k] = max(peaks[k], abs(self.q[j][k] - self.q[i][k]) / dt)
+                peaks[k] = max(peaks[k], abs(self.q[i + 1][k] - self.q[i][k]) / dt)
         return peaks
 
     def to_dict(self) -> dict:
@@ -243,6 +243,7 @@ class Plan:
     speed: float
     loops: Optional[int]        # None: until stopped
     limits: list[tuple[float, float]] = field(default_factory=list)   # per robot joint; targets are clipped
+    seamless: bool = False      # the end meets the start: loops follow without a transition
 
     @property
     def loop_seconds(self) -> float:
@@ -261,31 +262,58 @@ class Plan:
         return self.pose(0.0)
 
 
+MAX_LOOPS = 1_000_000_000
+
+
 def make_plan(traj: Trajectory, joint_names: list[str], limits: list[tuple[float, float]], start: list[float],
               speed: float, loops: Optional[int], max_speed: float, max_joint_speed: float) -> Plan:
-    """Check a trajectory against the robot and the station limits; TrajectoryError says why not."""
-    if not (math.isfinite(speed) and 0 < speed <= max_speed):
+    """Check a trajectory against the robot and the station limits; TrajectoryError says why not.
+
+    Every segment between consecutive samples, as commanded (clipped to the limits) and scaled by
+    ``speed``, must stay under ``max_joint_speed``. The end loops straight back to the start only
+    when that step is under SEAMLESS_DEG and also under the speed limit over one sample period;
+    otherwise the arm moves back to the start at the approach speed between loops."""
+    if not (isinstance(speed, (int, float)) and not isinstance(speed, bool) and math.isfinite(speed)
+            and 0 < speed <= max_speed):
         raise TrajectoryError(f"speed must be in (0, {max_speed:g}]")
-    if loops is not None and (not isinstance(loops, int) or isinstance(loops, bool) or loops < 1):
-        raise TrajectoryError("loops must be a positive integer or null (until stopped)")
+    if loops is not None and (not isinstance(loops, int) or isinstance(loops, bool) or not 1 <= loops <= MAX_LOOPS):
+        raise TrajectoryError(f"loops must be an integer in [1, {MAX_LOOPS}] or null (until stopped)")
     unknown = [j for j in traj.joints if j not in joint_names]
     if unknown:
         raise TrajectoryError(f"trajectory joints {unknown} are not on this robot ({joint_names})")
+    if len(set(traj.joints)) != len(traj.joints):
+        raise TrajectoryError("a joint is named more than once")
     index = [joint_names.index(j) for j in traj.joints]
-    if not all(math.isfinite(v) for v in start):
+    if len(start) != len(joint_names) or not all(math.isfinite(v) for v in start):
         raise TrajectoryError("no reading for every joint; cannot plan from the present pose")
+    loop_seconds = traj.duration / speed
+    if not (math.isfinite(loop_seconds) and loop_seconds > 0):
+        raise TrajectoryError("the loop duration at this speed is out of range")
     grace = math.radians(LIMIT_GRACE_DEG)
-    for k, name in zip(index, traj.joints):
+    cols = []
+    for c, (k, name) in enumerate(zip(index, traj.joints)):
         lo, hi = limits[k]
-        col = [row[traj.joints.index(name)] for row in traj.q]
+        col = [row[c] for row in traj.q]
         if min(col) < lo - grace or max(col) > hi + grace:
             raise TrajectoryError(f"{name} leaves its limits [{math.degrees(lo):.1f}, {math.degrees(hi):.1f}] deg "
                                   f"(trajectory spans {math.degrees(min(col)):.1f}..{math.degrees(max(col)):.1f})")
-    peaks = traj.peak_speed()
-    worst = max(range(len(peaks)), key=lambda k: peaks[k])
-    if peaks[worst] * speed > max_joint_speed:
-        allowed = max_joint_speed / peaks[worst]
-        raise TrajectoryError(f"{traj.joints[worst]} would reach {math.degrees(peaks[worst] * speed):.0f} deg/s at "
-                              f"speed {speed:g}, above the {math.degrees(max_joint_speed):.0f} deg/s limit; "
-                              f"use speed <= {allowed:.2f}")
-    return Plan(traj=traj, index=index, hold=list(start), speed=speed, loops=loops, limits=list(limits))
+        cols.append([min(hi, max(lo, v)) for v in col])   # what is commanded
+    t = traj.t
+    worst = (0.0, 0, 0)   # speed at 1x, joint, segment
+    for c in range(len(cols)):
+        col = cols[c]
+        for i in range(len(t) - 1):
+            v = abs(col[i + 1] - col[i]) / (t[i + 1] - t[i])
+            if v > worst[0]:
+                worst = (v, c, i)
+    peak, c, i = worst
+    if peak * speed > max_joint_speed:
+        raise TrajectoryError(f"{traj.joints[c]} would reach {math.degrees(peak * speed):.0f} deg/s at speed {speed:g} "
+                              f"(t = {t[i]:.3f} s), above the {math.degrees(max_joint_speed):.0f} deg/s limit; "
+                              f"use speed <= {max_joint_speed / peak:.2f}")
+    # The wrap from the last sample to the first, taken within one sample period.
+    period = min(t[1] - t[0], t[-1] - t[-2])
+    steps = [abs(col[0] - col[-1]) for col in cols]
+    seamless = all(d <= math.radians(SEAMLESS_DEG) and d / period * speed <= max_joint_speed for d in steps)
+    return Plan(traj=traj, index=index, hold=list(start), speed=float(speed), loops=loops, limits=list(limits),
+                seamless=seamless)

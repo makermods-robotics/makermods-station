@@ -326,7 +326,7 @@ class Worker:
                     self.robot.command(plan.pose(plan.loop_seconds), math.radians(lim.max_joint_speed_deg_s))
                     self._begin_stop(f"completed {r.loops_done} loop{'s' if r.loops_done != 1 else ''}")
                     return
-                if plan.traj.seamless:
+                if plan.seamless:
                     r.t0 += plan.loop_seconds
                     t -= plan.loop_seconds
                 else:

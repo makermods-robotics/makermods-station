@@ -153,10 +153,12 @@ possible (an `<img>` tag, a browser WebSocket).
 `trajectories/<name>.json`: `{"name", "joints": [...], "t": [s...], "q": [[rad...]...]}`. Joints a
 trajectory does not name hold their pose from the start of the run. A run enables at the measured
 pose, moves to the first waypoint at `approach_speed_deg_s`, then plays at the recorded timing ×
-`speed`. A trajectory that ends where it starts loops seamlessly; otherwise the arm moves back to
-the first waypoint between loops. Runs are refused when a joint would leave its limits by more
-than 10° (samples just past a limit, such as the rest pose, are clipped to it) or move faster than
-`max_joint_speed_deg_s` at the requested speed.
+`speed`. A trajectory loops without a transition only when its end is within 1° of its start and
+that step, taken in one sample period, is under the speed limit; otherwise the arm moves back to the
+first waypoint between loops. Runs are refused, before torque comes on, when a joint is named twice
+or is not on the robot, would leave its limits by more than 10° (samples just past a limit, such as
+the rest pose, are clipped to it), or would move faster than `max_joint_speed_deg_s` at the requested
+speed between any two samples.
 
 The built-in `default` is an 8 s multi-joint sine (10–15° amplitudes, at most 24°/s) around a
 raised pose (shoulder_lift −20°, elbow_flex +25°: the tool about 10 cm above rest), with the tool
