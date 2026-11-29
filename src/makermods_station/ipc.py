@@ -5,8 +5,12 @@ The worker is the server. A client sends ``{"id": n, "cmd": "...", "args": {...}
 "code": 409, "error": "..."}``. The worker also pushes ``{"type": "sample", ...}`` every loop and
 ``{"type": "status", ...}`` on every change. The server never blocks on a slow client: samples
 are dropped while its buffer is full, and a client that stops reading entirely is disconnected.
-The API's client sends ``{"cmd": "heartbeat"}`` (no reply) every HEARTBEAT_S; a run stops when
-those stop coming (station.api_grace_s).
+
+A client first sends ``{"cmd": "hello", "args": {"instance": ...}}`` with the station instance the
+daemon gave both processes ($MM_STATION_INSTANCE); the worker accepts nothing else, pushes nothing,
+and drops a client with another instance, and the client uses the worker only once the reply names
+its own instance. Then the client sends ``{"cmd": "heartbeat"}`` (no reply) every HEARTBEAT_S; a run
+stops when those stop coming (station.api_grace_s).
 """
 
 from __future__ import annotations
@@ -28,6 +32,10 @@ SAMPLE_BACKLOG = 64 * 1024        # bytes queued for a client above which sample
 MAX_BACKLOG = 4 * 1024 * 1024     # above which the client is disconnected
 MAX_LINE = 1024 * 1024
 HEARTBEAT_S = 0.5
+HELLO_TIMEOUT_S = 5.0
+ENV_INSTANCE = "MM_STATION_INSTANCE"      # the daemon's per-start identity, shared by its two children
+ENV_LIVENESS_FD = "MM_STATION_LIVENESS_FD"  # the worker's end of its liveness pipe to the daemon
+EXIT_LOCKED = 3                           # the worker's exit status when another worker holds the station
 
 
 def encode(obj: Any) -> bytes:
@@ -39,6 +47,7 @@ class _Conn:
         self.sock = sock
         self.inbuf = bytearray()
         self.outbuf = bytearray()
+        self.ready = False   # said hello with this station's instance
 
 
 class Server:
@@ -70,6 +79,11 @@ class Server:
     @property
     def clients(self) -> int:
         return len(self.conns)
+
+    def drop(self, c: _Conn) -> None:
+        """Disconnect a client after sending what is queued for it, as far as the socket takes it now."""
+        self._flush(c)
+        self._drop(c)
 
     def _drop(self, c: _Conn) -> None:
         self.conns.pop(c.sock.fileno(), None)
@@ -115,7 +129,7 @@ class Server:
             return
         data = None
         for c in list(self.conns.values()):
-            if droppable and len(c.outbuf) > SAMPLE_BACKLOG:
+            if not c.ready or (droppable and len(c.outbuf) > SAMPLE_BACKLOG):
                 continue
             if data is None:
                 data = encode(obj)
@@ -186,9 +200,10 @@ class AsyncClient:
     """The API process's connection to the worker: requests with replies, plus a push feed.
     Reconnects on its own; ``connected`` says whether the worker is reachable now."""
 
-    def __init__(self, path: Path, on_push: Callable[[dict], None], on_connect: Optional[Callable[[], None]] = None,
-                 on_disconnect: Optional[Callable[[], None]] = None):
+    def __init__(self, path: Path, instance: str, on_push: Callable[[dict], None],
+                 on_connect: Optional[Callable[[], None]] = None, on_disconnect: Optional[Callable[[], None]] = None):
         self.path = Path(path)
+        self.instance = instance
         self.on_push = on_push
         self.on_connect = on_connect
         self.on_disconnect = on_disconnect
@@ -217,6 +232,10 @@ class AsyncClient:
                 if getattr(e, "errno", None) not in (None, errno.ENOENT, errno.ECONNREFUSED):
                     log.debug("worker socket: %s", e)
                 await asyncio.sleep(0.5)
+                continue
+            if not await self._hello(reader, writer):
+                writer.close()
+                await asyncio.sleep(2.0)
                 continue
             self._writer = writer
             self.connected = True
@@ -254,6 +273,21 @@ class AsyncClient:
                 writer.close()
                 log.warning("arm worker connection closed; reconnecting")
             await asyncio.sleep(0.2)
+
+    async def _hello(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+        """Is this our station's worker? Nothing (no command, no heartbeat) goes out before it says so."""
+        try:
+            writer.write(encode({"id": 0, "cmd": "hello", "args": {"instance": self.instance}}))
+            line = await asyncio.wait_for(reader.readline(), HELLO_TIMEOUT_S)
+            msg = json.loads(line) if line else {}
+        except (asyncio.TimeoutError, ConnectionError, ValueError, OSError) as e:
+            log.warning("arm worker handshake failed: %s", e or type(e).__name__)
+            return False
+        if msg.get("type") == "reply" and msg.get("ok") and (msg.get("data") or {}).get("instance") == self.instance:
+            return True
+        log.error("the worker at %s belongs to another station (%s); not using it", self.path,
+                  msg.get("error", "instance mismatch"))
+        return False
 
     async def _heartbeat(self, writer: asyncio.StreamWriter) -> None:
         line = encode({"cmd": "heartbeat"})

@@ -37,6 +37,11 @@ class RobotConfig:
     # Motors on old firmware report no torque state. False: the station never reports their torque
     # as off (it stays "unknown"); True: it trusts the SDK's disable acknowledgement for them.
     allow_unreported_torque: bool = False
+    # A run starts only from the folded rest pose (it returns there and releases torque at the end).
+    # Joint name -> degrees; None: the robot's own rest pose (the Maker Arm: shoulder_lift, elbow_flex,
+    # wrist_flex and wrist_yaw at 0, folded; the pan, the wrist roll and the gripper are not checked).
+    rest_pose_deg: Optional[dict] = None
+    rest_tolerance_deg: float = 5.0
 
 
 @dataclass
@@ -93,7 +98,18 @@ class StationConfig:
 
     @property
     def socket_path(self) -> Path:
-        return self.run_dir / "worker.sock"
+        """The worker's socket: one per station (its port), so stations sharing a runtime dir never meet."""
+        return self.run_dir / f"worker-{self.port}.sock"
+
+    @property
+    def lock_path(self) -> Path:
+        """Held by the daemon for its lifetime: a second daemon for the same station refuses to start."""
+        return self.run_dir / f"station-{self.port}.lock"
+
+    @property
+    def worker_lock_path(self) -> Path:
+        """Held by the worker (it may outlive a killed daemon)."""
+        return self.run_dir / f"worker-{self.port}.lock"
 
     @property
     def run_dir(self) -> Path:
@@ -176,6 +192,14 @@ def load(path: Optional[str | Path] = None) -> StationConfig:
     for name in ("run_log_max_mb", "min_free_mb", "max_recording_s", "api_grace_s", "reconnect_s"):
         if not (math.isfinite(getattr(cfg, name)) and getattr(cfg, name) > 0):
             raise ConfigError(f"station.{name} must be positive")
+    r = cfg.robot
+    if r.rest_pose_deg is not None and not (
+            isinstance(r.rest_pose_deg, dict) and r.rest_pose_deg
+            and all(isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for k, v in r.rest_pose_deg.items())):
+        raise ConfigError("robot.rest_pose_deg: a mapping of joint name to degrees")
+    if not (isinstance(r.rest_tolerance_deg, (int, float)) and 0 < r.rest_tolerance_deg <= 20):
+        raise ConfigError("robot.rest_tolerance_deg must be in (0, 20]")
     if cfg.token_file is not None:
         if cfg.token:
             raise ConfigError("set station.token or station.token_file, not both")

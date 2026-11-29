@@ -237,6 +237,8 @@ def test_api_loss_stops_a_run(cfg, robot, store):
                 if m.get("type") == "status":
                     return m
 
+        f.write(b'{"id": 0, "cmd": "hello", "args": {"instance": ""}}\n')
+        f.flush()
         while status()["state"] != "idle":
             assert time.monotonic() < deadline
         f.write(b'{"cmd": "heartbeat"}\n{"id": 1, "cmd": "run", "args": {"trajectory": "short"}}\n')
@@ -253,5 +255,100 @@ def test_api_loss_stops_a_run(cfg, robot, store):
         assert st["last_run"]["result"] == "rest" and time.monotonic() - started >= 1.0
         sock.close()
     finally:
+        stop.set()
+        t.join(timeout=20)
+
+
+def test_offline_clears_the_cached_sample():
+    from makermods_station.api import Feed
+
+    async def scenario():
+        feed = Feed()
+        feed.push({"type": "sample", "seq": 1, "t": time.time(), "q": [0.0]})
+        feed.push({"type": "status", "state": "idle", "robot": {"connected": True}})
+        assert feed.current_sample() is not None
+        feed.push({"type": "status", "state": "offline", "robot": {"connected": False}})
+        return feed.current_sample()
+
+    import asyncio
+    assert asyncio.run(scenario()) is None
+
+
+def test_an_expired_ticket_cannot_reopen_the_stream(cfg, robot, store, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    from makermods_station import api as api_mod
+    monkeypatch.setattr(api_mod, "TICKET_TTL_S", 0.5)
+    cfg.token = "s3cret"
+    stop = threading.Event()
+    t = threading.Thread(target=serve, args=(cfg, robot, stop), daemon=True)
+    t.start()
+    try:
+        with TestClient(create_app(cfg)) as client:
+            ticket = client.post("/v1/tickets", headers={"Authorization": "Bearer s3cret"}).json()["ticket"]
+            with client.websocket_connect(f"/v1/stream?ticket={ticket}") as ws:
+                assert ws.receive_json()["type"] == "status"
+            time.sleep(0.7)
+            with pytest.raises(WebSocketDisconnect) as e:
+                with client.websocket_connect(f"/v1/stream?ticket={ticket}") as ws:   # a reconnect
+                    ws.receive_json()
+            assert e.value.code == 4401
+    finally:
+        stop.set()
+        t.join(timeout=20)
+
+
+def test_an_api_never_uses_another_stations_worker(cfg, robot, store, monkeypatch):
+    """A worker with another instance id: the API never reports it, sends it no command, and its
+    heartbeats never count."""
+    from makermods_station.worker import Worker
+    beats = []
+    real = Worker.api_heartbeat
+    monkeypatch.setattr(Worker, "api_heartbeat", lambda self: beats.append(1) or real(self))
+    stop = threading.Event()
+    t = threading.Thread(target=serve, args=(cfg, robot, stop), kwargs={"instance": "hardware"}, daemon=True)
+    t.start()
+    try:
+        with TestClient(create_app(cfg, instance="other")) as client:
+            time.sleep(2.0)
+            st = client.get("/v1/status").json()
+            assert st["state"] == "unavailable" and st["api"]["worker_connected"] is False
+            assert client.post("/v1/run", json={"trajectory": "short"}).status_code == 503
+        assert beats == []
+    finally:
+        stop.set()
+        t.join(timeout=20)
+
+
+def test_an_api_that_cannot_bind_never_reaches_the_worker(cfg, robot, store, monkeypatch, tmp_path):
+    """The HTTP port is bound before the API connects to the worker: an API that cannot serve
+    never sends a heartbeat (which would keep a run alive)."""
+    import socket
+    import subprocess
+    import sys
+    from makermods_station.worker import Worker
+    beats = []
+    real = Worker.api_heartbeat
+    monkeypatch.setattr(Worker, "api_heartbeat", lambda self: beats.append(1) or real(self))
+    busy = socket.socket()
+    busy.bind(("127.0.0.1", 0))
+    busy.listen()
+    port = cfg.port = busy.getsockname()[1]   # the worker's socket is named after the port
+    stop = threading.Event()
+    t = threading.Thread(target=serve, args=(cfg, robot, stop), daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not cfg.socket_path.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        f = tmp_path / "api.yaml"
+        f.write_text(f"station: {{port: {port}, data_dir: {cfg.data_dir}, runtime_dir: {cfg.run_dir}}}\n")
+        out = subprocess.run([sys.executable, "-m", "makermods_station.api", "--config", str(f)],
+                             capture_output=True, text=True, timeout=30)
+        assert out.returncode != 0
+        time.sleep(0.5)
+        assert beats == [], out.stderr
+    finally:
+        busy.close()
         stop.set()
         t.join(timeout=20)

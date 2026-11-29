@@ -9,7 +9,8 @@ ExecStart=%h/makermods-station/.venv/bin/mm-daemon --config %h/makermods-station
 # Stopping returns a running arm to rest and confirms torque off before the worker exits. If the
 # arm cannot get to rest it keeps holding and the stop waits for an operator (`mm stop` retries,
 # `mm release --yes` drops it), so there is no stop timeout: a timeout would SIGKILL the worker
-# and drop the arm. The daemon kills the worker itself only if its heartbeat stops (hung).
+# and drop the arm. The daemon kills the worker itself only if it stops reporting (hung) while not
+# holding the arm, or after a second stop request (`systemctl kill`) forces it.
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=infinity

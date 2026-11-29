@@ -207,6 +207,7 @@ class Recorder:
         self.name = check_name(name)
         self.joints = list(joints)
         self.started = time.monotonic()
+        self.last = self.started   # monotonic time of the latest add(), sample kept or not
         self.created = now_iso()
         self.min_dt = min_dt
         self.t: list[float] = []
@@ -214,6 +215,7 @@ class Recorder:
         self.gaps = 0   # samples skipped because a joint had no reading
 
     def add(self, now: float, q: list[float]) -> None:
+        self.last = now
         if not all(math.isfinite(v) for v in q):
             self.gaps += 1
             return

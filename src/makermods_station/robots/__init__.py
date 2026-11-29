@@ -27,6 +27,7 @@ class Robot(Protocol):
     limits: list[tuple[float, float]]    # rad, per joint
     temp_limits: list[Optional[float]]   # °C, per joint: the robot's own stop temperature, if it has one
     tick_stall_s: float                  # a control loop silent this long counts as stalled
+    rest_pose: dict[str, float]          # rad: the supported pose a run must start from (and returns to)
 
     def connect(self, clear_faults: bool = False) -> None:
         """Find the motors and read them. Never changes torque; ``clear_faults`` clears motor faults."""
@@ -39,10 +40,14 @@ class Robot(Protocol):
     def torque_owned(self) -> bool:
         """This process's control session has torque on."""
     def torque_report(self, fresh_s: float) -> list[str]:
-        """Per joint, from the motor's own latest reply: "on", "off", "stale" or "unreported"."""
+        """Per joint, from the motor's own latest reply: "on" (run mode), "off" (reset mode only),
+        "stale", "unreported" (no mode bits), or "mode N" (any other mode: not off)."""
     @property
     def unconfirmed_disable(self) -> list[str]:
         """Joints whose last torque-off was not acknowledged."""
+    @property
+    def disable_acked(self) -> list[str]:
+        """Joints whose torque-off this session saw acknowledged, with no connect or enable since."""
     @property
     def fault(self) -> Optional[str]:
         """Why the robot's own safety layer stopped it (it then holds), or None."""
@@ -53,6 +58,9 @@ class Robot(Protocol):
         """Seconds since the control loop last ran (inf: not this session)."""
     def tick_gap_max(self) -> float:
         """Longest gap between control-loop iterations since the last call, s."""
+    def take_overrun(self) -> float:
+        """The longest gap between control-loop iterations above tick_stall_s since the last call
+        (0.0: none). Latched by the loop itself, so a pause that has ended still shows."""
     def read_watchdogs(self) -> dict[str, Optional[float]]:
         """Each joint's motor-side command watchdog, ms (0 off, None unknown). Read-only."""
     def enable(self, speed: Optional[float] = None, cancel=None) -> None:

@@ -56,7 +56,10 @@ class Driver:
         period = 1.0 / self.worker.cfg.loop_hz
         while not self._stop.is_set():
             with self.lock:
-                self.worker.step()
+                try:
+                    self.worker.step()
+                except Exception as e:   # as serve() does
+                    self.worker.on_error(e)
             time.sleep(period)
 
     def call(self, cmd, **args):

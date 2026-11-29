@@ -44,8 +44,8 @@ def install_tick_counter(arm, on_tick: Callable[[], None]) -> None:
 
 class SdkArm:
     """Wraps an SDK ``Arm``. While torque is on the SDK runs its own control loop thread; this
-    adapter counts its iterations and their spacing to report the loop's real rate and to notice
-    when it stops."""
+    adapter counts its iterations and their spacing to report the loop's real rate, to notice when
+    it stops, and to latch any pause longer than ``tick_stall_s`` (even one that has ended)."""
 
     def __init__(self, arm, type_name: str, sim=None):
         self.arm = arm
@@ -57,9 +57,15 @@ class SdkArm:
         # A control loop silent this long counts as stalled (J2/J3 of the v2 drop torque after 200 ms
         # without commands). Simulated arms run on a loaded test machine at a lower rate.
         self.tick_stall_s = 0.5 if sim is not None else 0.1
+        # The folded zero pose (per the profiles) for every joint the SDK returns to rest; see maker_arm().
+        self.rest_pose = {j.label: 0.0 for j in arm.config.joints if j.return_to_rest}
+        from maker_arm.protocol import MODE_RESET, MODE_RUN
+        self._mode_off, self._mode_on = MODE_RESET, MODE_RUN
         self._ticks = 0
         self._last_tick: Optional[float] = None
         self._gap = 0.0
+        self._overrun = 0.0
+        self._acked: set[str] = set()   # torque-off acknowledged since connect, no enable since
         self._lock = threading.Lock()
         install_tick_counter(arm, self._on_tick)
 
@@ -67,11 +73,15 @@ class SdkArm:
         now = time.perf_counter()
         with self._lock:
             if self._last_tick is not None:
-                self._gap = max(self._gap, now - self._last_tick)
+                gap = now - self._last_tick
+                self._gap = max(self._gap, gap)
+                if gap > self.tick_stall_s:
+                    self._overrun = max(self._overrun, gap)
             self._last_tick = now
             self._ticks += 1
 
     def connect(self, clear_faults: bool = False) -> None:
+        self._acked = set()
         self.arm.connect(clear_faults=clear_faults)
         # connect() reads every motor before it learns whether the firmware reports torque state;
         # read again so the torque report rests on replies that carry it.
@@ -81,6 +91,7 @@ class SdkArm:
         """Close the bus. Only for torque off: the SDK's disconnect() releases held motors."""
         if self.torque_owned:
             raise RuntimeError("refusing to disconnect while the SDK holds the arm")
+        self._acked = set()
         self.arm.disconnect()
 
     def read_idle(self) -> bool:
@@ -105,17 +116,22 @@ class SdkArm:
         return self.arm.state.name in ("ENABLED", "FAULT")
 
     def torque_report(self, fresh_s: float) -> list[str]:
-        """Per motor, from its own latest reply: "on", "off", "stale" (no reply within ``fresh_s``)
-        or "unreported" (old firmware sends no torque state)."""
+        """Per motor, from the mode bits of its own latest reply: "on" (run mode), "off" (reset mode,
+        nothing else), "stale" (no reply within ``fresh_s``), "unreported" (old firmware sends no
+        mode bits) or "mode N" (calibration or an undefined mode: not off)."""
         out = []
         for m in self.arm.motors:
             fb = m.feedback
             if fb is None or not m.feedback_age < fresh_s:
                 out.append("stale")
-            elif fb.enabled is None:
+            elif not m.params_supported:
                 out.append("unreported")
+            elif fb.mode == self._mode_on:
+                out.append("on")
+            elif fb.mode == self._mode_off:
+                out.append("off")
             else:
-                out.append("on" if fb.enabled else "off")
+                out.append(f"mode {fb.mode}")
         return out
 
     @property
@@ -123,6 +139,15 @@ class SdkArm:
         """Joints whose last torque-off the SDK could not confirm."""
         ids = set(self.arm.unconfirmed_disable or ())
         return [j.label for j in self.arm.config.joints if j.motor_id in ids]
+
+    @property
+    def disable_acked(self) -> list[str]:
+        return [n for n in self.joint_names if n in self._acked]
+
+    def _note_release(self) -> None:
+        """After a torque-off this session sent: the joints that acknowledged it."""
+        if not self.torque_owned:
+            self._acked = set(self.joint_names) - set(self.unconfirmed_disable)
 
     @property
     def fault(self) -> Optional[str]:
@@ -141,6 +166,11 @@ class SdkArm:
     def tick_gap_max(self) -> float:
         with self._lock:
             gap, self._gap = self._gap, 0.0
+        return gap
+
+    def take_overrun(self) -> float:
+        with self._lock:
+            gap, self._overrun = self._overrun, 0.0
         return gap
 
     def read_watchdogs(self) -> dict[str, Optional[float]]:
@@ -163,19 +193,34 @@ class SdkArm:
     def enable(self, speed: Optional[float] = None, cancel: Optional[threading.Event] = None) -> None:
         with self._lock:
             self._last_tick = None
+            self._overrun = 0.0
+        self._acked = set()   # torque may come on; even a failed enable proves nothing about release
         self.arm.enable(cancel=cancel, speed=speed)
 
     def command(self, q: list[float], speed: Optional[float]) -> bool:
         return self.arm.move_to(q, speed=speed, wait=False)
 
     def stop(self) -> bool:
-        return self.arm.stop()
+        held = self.torque_owned
+        ok = self.arm.stop()
+        if ok and held:   # stop() without a held arm sends nothing, so it acknowledges nothing
+            self._note_release()
+        return ok
 
     def release(self) -> None:
+        connected = self.arm.state.name != "DISCONNECTED"
         self.arm.disable()
+        if connected:     # disable() sent a confirmed torque-off to every motor
+            self._note_release()
 
     def clear_faults(self) -> None:
         self.arm.clear_faults()
+
+
+# The Maker Arm's joints that carry the arm against gravity, at 0 when folded against the base. The
+# shoulder pan (a vertical axis) and the wrist roll (about the tool axis) cannot drop the arm and sit
+# anywhere at rest; the gripper is not part of the rest return.
+MAKER_REST_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw")
 
 
 def maker_arm(cfg: RobotConfig) -> SdkArm:
@@ -185,12 +230,14 @@ def maker_arm(cfg: RobotConfig) -> SdkArm:
     if cfg.backend == "mock":
         from maker_arm import testing
         arm, sim = testing.simulated_arm(config, temperature=30.0)
-        return SdkArm(arm, cfg.type, sim)
-    from maker_arm.rig import ArmSpec
-
-    spec = ArmSpec(backend=cfg.backend, port=cfg.port, channel=cfg.channel, profile=cfg.profile)
-    from maker_arm.arm import Arm
-    return SdkArm(Arm(config, spec.open_backend()), cfg.type)
+        robot = SdkArm(arm, cfg.type, sim)
+    else:
+        from maker_arm.arm import Arm
+        from maker_arm.rig import ArmSpec
+        spec = ArmSpec(backend=cfg.backend, port=cfg.port, channel=cfg.channel, profile=cfg.profile)
+        robot = SdkArm(Arm(config, spec.open_backend()), cfg.type)
+    robot.rest_pose = {n: 0.0 for n in MAKER_REST_JOINTS}
+    return robot
 
 
 def maker_arm_urdf() -> Path:

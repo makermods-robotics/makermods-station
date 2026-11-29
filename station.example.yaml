@@ -18,6 +18,9 @@ robot:
   profile: maker_arm_v2      # Maker Arm v2 (RS10P on J2/J3)
   backend: gs_usb            # mock (the default without a config file): simulated motors
   port: gs_usb:0027002E4146570520313238
+  # A run starts only from the folded rest pose (shoulder_lift, elbow_flex, wrist_flex, wrist_yaw at 0,
+  # within rest_tolerance_deg); rest_pose_deg: {joint: deg, ...} sets another supported pose.
+  rest_tolerance_deg: 5
 
 limits:
   max_temp_c: 70             # stop a run when any joint reaches this (at most 70; the gripper keeps the SDK's 55)

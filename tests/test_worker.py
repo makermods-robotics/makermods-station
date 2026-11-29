@@ -1,6 +1,7 @@
 import csv
 import json
 import math
+import time
 
 import pytest
 
@@ -116,19 +117,19 @@ def test_record_then_play_back(driver, cfg):
         driver.call("record_start", name="hand2")
     assert e.value.code == 409
     joints = sim.config.joints
-    for k in range(40):   # move shoulder_lift and elbow by "hand"
+    for k in range(81):   # move shoulder_lift and elbow by "hand", out from rest and back
+        deg = 0.5 * min(k, 80 - k)
         with driver.lock:
-            for name, deg in (("shoulder_lift", -10 - 0.4 * k), ("elbow_flex", 10 + 0.4 * k)):
+            for name, sign in (("shoulder_lift", -1), ("elbow_flex", 1)):
                 j = joints[[x.label for x in joints].index(name)]
-                sim.motor(name).position = math.radians(deg) * j.direction + j.offset
+                sim.motor(name).position = math.radians(sign * deg) * j.direction + j.offset
         driver.until(lambda w: True)
-        import time
         time.sleep(0.02)
     res = driver.call("record_stop")
     assert res["name"] == "hand" and res["samples"] > 20
     saved = json.loads((cfg.trajectories_dir / "hand.json").read_text())
     lift = [row[1] for row in saved["q"]]
-    assert math.degrees(min(lift)) < -20 < math.degrees(max(lift))
+    assert math.degrees(min(lift)) < -18 and math.degrees(max(lift)) > -1
     with pytest.raises(CommandFailed) as e:
         driver.call("record_start", name="hand")
     assert e.value.code == 409   # exists
@@ -170,7 +171,6 @@ def test_shutdown_brings_a_run_to_rest_first(driver):
 
 # ── fault injection ──
 import threading  # noqa: E402
-import time  # noqa: E402
 
 from conftest import Driver, drop_frames  # noqa: E402
 from makermods_station.robots.sdk_arm import maker_arm  # noqa: E402
@@ -195,7 +195,7 @@ def test_failed_return_on_shutdown_keeps_holding(driver):
     with driver.lock:
         assert not w.done and w.state == "recovery" and w.robot.torque_owned
         assert "shutting down once torque is off" in w.message
-        assert w.heartbeat()["holding"] is True
+        assert w.liveness()["holding"] is True
     assert _disables(sim) == disables, "shutdown must not turn torque off"
     with pytest.raises(CommandFailed):
         driver.call("run", trajectory="short")
@@ -429,3 +429,224 @@ def test_motors_holding_at_connect_is_recovery(cfg, store):
         d.until(lambda w: w.state == "idle")
     finally:
         d.close()
+
+
+# ── round 2: recovery, start checks, torque evidence, latched pauses ──
+from maker_arm import testing as sdk_testing  # noqa: E402
+from maker_arm._sim_motor import feedback_bytes  # noqa: E402
+from maker_arm.config import ArmConfig, profile_path  # noqa: E402
+from makermods_station import worker as worker_mod  # noqa: E402
+from makermods_station.robots.sdk_arm import SdkArm  # noqa: E402
+
+
+def _set_joint_deg(sim, name, deg):
+    j = next(x for x in sim.config.joints if x.label == name)
+    sim.motor(name).position = math.radians(deg) * j.direction + j.offset
+
+
+def _report_mode(sim, joint, mode):
+    """Make a simulated motor report ``mode`` in its feedback (1: calibration); returns an undo."""
+    m = sim.motor(joint)
+    m.feedback = lambda: (m.host_id, feedback_bytes(m.motor_id, m.position, temp=m.temperature, mode=mode,
+                                                    params=m.params))
+    return lambda: m.__dict__.pop("feedback")
+
+
+def test_failed_stop_completion_leaves_recovery_with_stop_and_release(driver):
+    """An exception in the bookkeeping after a return to rest that left the arm holding: recovery,
+    with stop and release still working."""
+    w, sim = driver.worker, driver.worker.robot.sim
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+
+    def broken(*_a, **_k):
+        raise RuntimeError("bookkeeping failed")
+
+    with driver.lock:
+        w._finish_run = broken
+    sim.fault("wrist_roll")            # the return to rest cannot be verified: the arm holds
+    driver.until(lambda w: w.state == "recovery" and w.op is None, timeout=20)
+    assert w.robot.torque_owned and w.run is None and "internal error" in w.fault_text
+    assert driver.call("stop")["message"] == "retrying the return to rest"
+    driver.until(lambda w: w.op is None and w.state == "recovery", timeout=20)
+    driver.call("release", confirm=True)
+    driver.until(lambda w: w.op is None and w.state == "fault" and w.torque == "off")
+
+
+def test_run_log_close_failure_still_settles(driver):
+    w = driver.worker
+    driver.call("run", trajectory="short", loops=1)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+
+    def broken(*_a, **_k):
+        raise OSError(5, "I/O error")
+
+    with driver.lock:
+        w.run.log.close = broken
+    driver.until(lambda w: w.state == "idle" and w.run is None, timeout=20)
+    assert w.last_run["result"] == "rest" and "I/O error" in w.last_run["log_error"]
+
+
+def test_slow_start_checks_past_the_deadline_are_refused(driver, monkeypatch):
+    w = driver.worker
+    real = worker_mod.free_bytes
+    monkeypatch.setattr(worker_mod, "free_bytes", lambda d: time.sleep(0.5) or real(d))
+    with pytest.raises(CommandFailed) as e:
+        driver.call("run", trajectory="short", request_id="slow1", deadline=time.monotonic() + 0.3)
+    assert e.value.code == 408 and w.state == "idle" and w.run is None and w.op is None
+    assert driver.call("request", id="slow1")["code"] == 408
+    assert not any(m.enabled for m in w.robot.sim.motors.values())
+
+
+def test_deadline_is_checked_again_just_before_enable(driver):
+    w = driver.worker
+    enables = []
+    real_read, real_enable = w.robot.read_watchdogs, w.robot.enable
+    w.robot.read_watchdogs = lambda: time.sleep(0.6) or real_read()
+    w.robot.enable = lambda **k: enables.append(1) or real_enable(**k)
+    driver.call("run", trajectory="short", deadline=time.monotonic() + 0.3)
+    driver.until(lambda w: w.state == "idle" and w.run is None, timeout=10)
+    assert enables == [] and w.last_run["result"] == "not started"
+    assert "expired before torque came on" in w.last_run["stop_reason"]
+
+
+def test_api_loss_during_enable_cancels_it(driver):
+    w, sim = driver.worker, driver.worker.robot.sim
+    w.cfg.api_grace_s = 0.3
+    real_enable = w.robot.enable
+
+    def slow_enable(speed=None, cancel=None):    # an enable still in progress when the API goes quiet
+        cancel.wait(3.0)
+        real_enable(speed=speed, cancel=cancel)
+
+    w.robot.enable = slow_enable
+    with driver.lock:
+        w.api_watchdog = True
+        w.api_heartbeat()
+    driver.call("run", trajectory="short")
+    driver.until(lambda w: w.state == "idle" and w.run is None, timeout=10)   # no heartbeats from here on
+    assert w.last_run["result"] == "not started"
+    assert w.last_run["stop_reason"].startswith("the API process was silent")
+    assert not any(m.enabled for m in sim.motors.values())
+
+
+def test_a_pause_that_ended_still_stops_the_run(driver):
+    """The worker loop and the SDK loop both pause; the SDK loop resumes first, so the tick age
+    looks healthy. The latched gap must stop the run before another waypoint goes out."""
+    w = driver.worker
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    sent = []
+    real = w.robot.command
+    with driver.lock:                                  # the worker loop is paused
+        w.robot.command = lambda q, speed: sent.append(q) or real(q, speed)
+        with w.robot._lock:
+            w.robot._last_tick = time.perf_counter() - 0.8   # as if the SDK loop had paused 0.8 s
+        time.sleep(0.05)                               # it resumes (and latches the gap) first
+        assert w.robot.tick_age() < w.robot.tick_stall_s
+    driver.until(lambda w: w.state != "running", timeout=5)
+    assert sent == []
+    driver.until(lambda w: w.run is None and w.op is None, timeout=20)
+    assert w.last_run["stop_reason"].startswith("control loop paused") and w.state == "fault"
+
+
+def test_calibration_mode_is_never_torque_off(driver):
+    w, sim = driver.worker, driver.worker.robot.sim
+    undo = _report_mode(sim, "elbow_flex", 1)
+    driver.until(lambda w: w.state == "recovery", timeout=5)
+    assert w.robot.torque_report(1.0)[2] == "mode 1" and w.torque == "unknown"
+    with pytest.raises(CommandFailed):
+        driver.call("run", trajectory="short")
+    undo()
+    driver.until(lambda w: w.state == "fault" and w.torque == "off", timeout=5)   # acknowledged, not idle
+
+
+def _legacy_robot(cfg):
+    config = ArmConfig.from_yaml(str(profile_path(cfg.robot.profile, None)))
+    arm, sim = sdk_testing.simulated_arm(config, temperature=30.0, params_supported=False)
+    return SdkArm(arm, "maker_arm", sim)
+
+
+def test_legacy_override_needs_an_acknowledged_disable(cfg, store):
+    cfg.robot.allow_unreported_torque = True
+    robot = _legacy_robot(cfg)
+    d = _driver_for(cfg, robot)
+    try:
+        d.until(lambda w: w.state == "recovery", timeout=10)   # nothing reported, nothing acknowledged yet
+        assert d.worker.torque == "unknown" and robot.torque_report(1.0)[0] == "unreported"
+        d.call("release", confirm=True)                         # a torque-off the motors acknowledge
+        d.until(lambda w: w.op is None and w.state == "fault" and w.torque == "off")
+        d.call("faults_clear")
+        d.until(lambda w: w.state == "idle")
+    finally:
+        d.close()
+
+
+def test_raised_start_is_refused(driver):
+    w, sim = driver.worker, driver.worker.robot.sim
+    with driver.lock:
+        _set_joint_deg(sim, "shoulder_lift", -40)
+        _set_joint_deg(sim, "elbow_flex", 50)
+    time.sleep(0.1)
+    with pytest.raises(CommandFailed, match="not at its rest pose") as e:
+        driver.call("run", trajectory="short")
+    assert e.value.code == 409 and "shoulder_lift -40.0" in e.value.message and w.state == "idle"
+    assert not any(m.enabled for m in sim.motors.values())
+
+
+def test_rest_pose_is_configurable(cfg, store):
+    cfg.robot.rest_pose_deg = {"shoulder_lift": -40, "elbow_flex": 50}
+    robot = maker_arm(cfg.robot)
+    _set_joint_deg(robot.sim, "shoulder_lift", -40)
+    _set_joint_deg(robot.sim, "elbow_flex", 50)
+    d = _driver_for(cfg, robot)
+    try:
+        d.until(lambda w: w.state == "idle")
+        d.call("run", trajectory="short", loops=1)
+        d.until(lambda w: w.state == "idle" and w.run is None, timeout=20)
+        assert d.worker.last_run["result"] == "rest"
+    finally:
+        d.close()
+
+
+def test_a_pause_while_recording_discards_it(driver, cfg):
+    w = driver.worker
+    driver.call("record_start", name="paused")
+    time.sleep(0.2)
+    with driver.lock:                 # the worker loop stops; readings are fresh again once it resumes
+        time.sleep(0.4)
+    driver.until(lambda w: w.state == "idle", timeout=5)
+    assert w.last_recording["saved"] is False and "no sample for" in w.last_recording["reason"]
+    assert not (cfg.trajectories_dir / "paused.json").exists()
+
+
+def test_recovery_survives_silence_and_reconnect(cfg, store):
+    robot = maker_arm(cfg.robot)
+    for m in robot.sim.motors.values():
+        m.enabled = True
+    d = _driver_for(cfg, robot)
+    w = d.worker
+    w.cfg.reconnect_s = 0.3
+    try:
+        d.until(lambda w: w.state == "recovery", timeout=10)
+        robot.sim.offline("wrist_roll")
+        d.until(lambda w: w.state == "offline", timeout=5)
+        for m in robot.sim.motors.values():
+            m.enabled = False           # torque went off (power cycled) while it was silent
+        robot.sim.offline("wrist_roll", False)
+        d.until(lambda w: w.state != "offline", timeout=10)
+        assert w.state == "fault" and "was in recovery" in w.fault_text    # never straight to idle
+    finally:
+        d.close()
+
+
+def test_liveness_says_holding_whenever_killing_could_drop_the_arm(driver):
+    w = driver.worker
+    assert w.liveness()["holding"] is False
+    driver.call("run", trajectory="short", loops=None)
+    assert w.liveness()["holding"] is True       # enabling
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    assert w.liveness()["holding"] is True
+    driver.call("stop")
+    driver.until(lambda w: w.state == "idle", timeout=20)
+    assert w.liveness()["holding"] is False

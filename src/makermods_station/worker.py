@@ -12,8 +12,8 @@ playing), stopping (returning to rest), fault (torque off, a fault to acknowledg
 on or unconfirmed outside a run: a return to rest that could not be verified, a torque-off the
 motors did not confirm, or motors found holding: stop retries, release drops the arm).
 
-Torque counts as off only when every motor's own latest reply says so; nothing else (the SDK's
-lifecycle, an acknowledged disable) is taken as proof.
+Torque counts as off only when every motor's own latest reply reports reset (disabled) mode;
+nothing else (the SDK's lifecycle, an acknowledged disable, any other mode) is taken as proof.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import argparse
 import collections
 import faulthandler
 import fcntl
-import json
+import hmac
 import logging
 import math
 import os
@@ -50,7 +50,7 @@ TEMP_STALE_S = 0.5       # running: no fresh temperature from a joint for this l
 APPROACH_EXTRA_S = 3.0   # time allowed beyond distance / approach speed
 SHUTDOWN_NOTE_S = 15.0   # how often a shutdown waiting on a holding arm says so
 REQUESTS_KEPT = 200      # outcomes of commands sent with a request_id
-HEARTBEAT_S = 0.5        # the heartbeat file the daemon watches
+LIVENESS_S = 0.5         # how often the worker tells the daemon it is alive (and whether it holds)
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 READ_STATES = ("idle", "recording", "fault", "recovery")
 
@@ -161,6 +161,7 @@ class Worker:
         self.last_recording: Optional[dict] = None
         self.sample: Optional[Sample] = None
         self.stall = StallWatch(cfg.stall, self.names)
+        self.rest = self._rest_pose()
         self.watchdog_ms: dict[str, Optional[float]] = {}
         self.control_stall: Optional[str] = None
         self.api_watchdog = False         # serve() turns it on: a run needs the API process alive
@@ -185,9 +186,20 @@ class Worker:
         self._last_status_push = 0.0
         self._next_shutdown_note = 0.0
         self._errors = 0
+        self._deadline: Optional[float] = None    # of the start command being handled
+        self._recovery_pending: Optional[str] = None   # recovery that went offline: kept until torque is off
         self.shutdown_requested = False
         self.forced_exit = False
         self.done = False
+
+    def _rest_pose(self) -> list[tuple[int, float]]:
+        """(joint index, rad) of the supported rest pose a run must start from."""
+        own = self.cfg.robot.rest_pose_deg
+        pose = {n: math.radians(v) for n, v in own.items()} if own is not None else dict(self.robot.rest_pose)
+        unknown = [n for n in pose if n not in self.names]
+        if unknown:
+            raise ValueError(f"robot.rest_pose_deg: {unknown} are not joints of this robot ({self.names})")
+        return [(self.names.index(n), q) for n, q in pose.items()]
 
     # ── helpers ──
     def _start_op(self, name: str, fn: Callable[[], Any], done: Callable[[Any, Optional[BaseException]], None]) -> None:
@@ -219,11 +231,13 @@ class Worker:
         report = self.robot.torque_report(FRESH_S)
         if "on" in report:
             return "on"
-        unconfirmed = set(self.robot.unconfirmed_disable)
+        acked = set(self.robot.disable_acked)
         for name, r in zip(self.names, report):
             if r == "off":
                 continue
-            if r == "unreported" and self.cfg.robot.allow_unreported_torque and name not in unconfirmed:
+            # Old firmware reports no mode: with the override, an acknowledged torque-off this session
+            # sent (and no enable since) stands in for it; never just "nothing reported".
+            if r == "unreported" and self.cfg.robot.allow_unreported_torque and name in acked:
                 continue
             return "unknown"
         return "off"
@@ -264,9 +278,17 @@ class Worker:
                  self.watchdog_ms)
         self.sample = self.robot.sample()
         torque = self._torque_state()
-        if torque == "off":
+        pending, self._recovery_pending = self._recovery_pending, None
+        if torque == "off" and pending:
+            self.state = "fault"
+            self.fault_text = (f"torque is off after reconnecting (was in recovery: {pending}); check the arm, "
+                               "then clear faults to continue")
+            log.warning("%s", self.fault_text)
+        elif torque == "off":
             faulted = self._faulted()
             self.state, self.fault_text = ("fault", faulted) if faulted else ("idle", None)
+        elif pending:
+            self._enter_recovery(f"{pending}; after reconnecting, torque is {torque} on {', '.join(self._not_off())}")
         else:
             self._enter_recovery(f"after connecting, torque is {torque} on {', '.join(self._not_off())} "
                                  "(a session this station does not own). Support the arm, then release; "
@@ -361,6 +383,8 @@ class Worker:
                 else:
                     self._check_torque_off(now, s)
         if self.connected:
+            if self.run is not None and self.state == "running" and self.op is not None:
+                self._watch_enable(now)
             if self.owned and self.op is None:
                 self._check_control(now)
             if self.run is not None and self.state == "running" and self.op is None:
@@ -388,14 +412,34 @@ class Worker:
         self._errors += 1
         if self._errors <= 3 or self._errors % 100 == 0:
             log.exception("worker step failed (%d so far)", self._errors)
+        reason = f"internal error: {e}"
         try:
             if self.run is not None and self.state == "running" and self.op is None:
-                self._begin_stop(f"internal error: {e}", fault=True)
+                self._begin_stop(reason, fault=True)
             elif self.run is not None and self.state == "running":
-                self.run.stop_requested = self.run.stop_requested or f"internal error: {e}"
+                self.run.stop_requested = self.run.stop_requested or reason
                 self.run.cancel.set()
+            elif self.op is None and self._half_settled():
+                self._abandon_run(reason)
         except Exception:
-            log.exception("could not start the return to rest after an internal error")
+            log.exception("could not settle after an internal error")
+            self._abandon_run(reason)
+
+    def _half_settled(self) -> bool:
+        """A state that needs an op behind it but has none (a completion failed part-way), or a
+        held arm outside a run or recovery."""
+        return self.state == "stopping" or (self.owned and self.state not in ("running", "recovery"))
+
+    def _abandon_run(self, reason: str) -> None:
+        """Recovery, first; then close what is left of a run. stop and release work from here."""
+        r, self.run = self.run, None
+        self._enter_recovery(f"{reason}; the arm may be holding: stop retries the return to rest, release "
+                             "drops it (support it first)")
+        if r is not None:
+            try:
+                self.last_run = r.log.close(reason, "unknown", self.robot.sample(), self.robot.ticks, r.loops_done)
+            except Exception:
+                log.exception("run %s: closing the run log failed", r.id)
 
     def _feedback_lost(self, now: float, lost: list[str]) -> None:
         text = (f"no feedback from {', '.join(lost)} for {FEEDBACK_LOST_S:g} s: check motor power and the "
@@ -408,6 +452,8 @@ class Worker:
         except Exception as e:
             log.error("disconnect failed: %s", e)
         self.connected = False
+        # Silence is not torque off: a recovery stays pending until a reconnect shows every motor off.
+        self._recovery_pending = self.fault_text if self.state == "recovery" else None
         self.state, self.message, self.fault_text = "offline", text, None
         self._next_connect = now + self.cfg.reconnect_s
 
@@ -433,8 +479,11 @@ class Worker:
                 self.state, self.fault_text = "fault", faulted
         elif self.state == "recording":
             stale = [n for n, a in zip(self.names, s.feedback_age) if not a < RECORD_GAP_S]
+            paused = now - self.recorder.last
             if stale:
                 self._abort_recording(f"no reading from {', '.join(stale)} for {RECORD_GAP_S:g} s")
+            elif paused > RECORD_GAP_S:   # fresh readings now, but nothing sampled in between
+                self._abort_recording(f"no sample for {paused:.2f} s (the station paused)")
             elif self.recorder.elapsed >= self.cfg.max_recording_s:
                 self._finish_recording(f"reached the {self.cfg.max_recording_s:g} s limit")
             else:
@@ -442,15 +491,31 @@ class Worker:
 
     def _check_control(self, now: float) -> None:
         """While the SDK holds the arm its control loop must keep running: without commands the
-        v2's J2/J3 drop torque after ~200 ms."""
+        v2's J2/J3 drop torque after ~200 ms. A pause that has already ended counts too (latched by
+        the loop: the worker may have been paused with it)."""
+        overrun = self.robot.take_overrun()
         age = self.robot.tick_age()
+        if overrun:
+            self._control_stalled(f"control loop paused: {overrun * 1e3:.0f} ms between iterations")
         if age > self.robot.tick_stall_s:
-            if self.control_stall is None:
-                self.control_stall = (f"control loop stalled: no iteration for {age * 1e3:.0f} ms "
-                                      "(J2/J3 drop torque ~200 ms after commands stop)")
-                log.error("%s", self.control_stall)
-                if self.state == "recovery":
-                    self.fault_text = f"{self.fault_text}; {self.control_stall}"
+            self._control_stalled(f"control loop stalled: no iteration for {age * 1e3:.0f} ms")
+
+    def _control_stalled(self, what: str) -> None:
+        if self.control_stall is None:
+            self.control_stall = f"{what} (J2/J3 drop torque ~200 ms after commands stop)"
+            log.error("%s", self.control_stall)
+            if self.state == "recovery":
+                self.fault_text = f"{self.fault_text}; {self.control_stall}"
+
+    def _send(self, q: list[float], speed: float) -> bool:
+        """A waypoint, unless the control loop paused since the last check: then the run stops."""
+        overrun = self.robot.take_overrun()
+        if overrun:
+            self._control_stalled(f"control loop paused: {overrun * 1e3:.0f} ms between iterations")
+            self._begin_stop(self.control_stall, fault=True)
+            return False
+        self.robot.command(q, speed)
+        return True
 
     def _rates(self, now: float) -> None:
         dt = now - self._rate_t
@@ -497,8 +562,9 @@ class Worker:
             return self.control_stall, True
         if r.log.failed:
             return f"run log failed ({r.log.failed})", False
-        if self.api_watchdog and now - self.api_seen > self.cfg.api_grace_s:
-            return f"the API process was silent for {now - self.api_seen:.1f} s", False
+        lost = self._api_lost(now)
+        if lost:
+            return lost, False
         hot = self._temperature_problem(s, TEMP_STALE_S)
         if hot:
             return hot, False
@@ -538,8 +604,8 @@ class Worker:
                 r.loops_done += 1
                 r.log.update(loops_completed=r.loops_done)
                 if plan.loops is not None and r.loops_done >= plan.loops:
-                    self.robot.command(plan.pose(plan.loop_seconds), math.radians(lim.max_joint_speed_deg_s))
-                    self._begin_stop(f"completed {r.loops_done} loop{'s' if r.loops_done != 1 else ''}")
+                    if self._send(plan.pose(plan.loop_seconds), math.radians(lim.max_joint_speed_deg_s)):
+                        self._begin_stop(f"completed {r.loops_done} loop{'s' if r.loops_done != 1 else ''}")
                     return
                 if plan.seamless:
                     r.t0 += plan.loop_seconds
@@ -547,7 +613,8 @@ class Worker:
                 else:
                     self._approach(now)
                     return
-            self.robot.command(plan.pose(t), math.radians(lim.max_joint_speed_deg_s))
+            if not self._send(plan.pose(t), math.radians(lim.max_joint_speed_deg_s)):
+                return
             stalled = self.stall.update(now, s)
             if stalled:
                 self._begin_stop(stalled)
@@ -562,7 +629,7 @@ class Worker:
         r.approach_target = target
         r.approach_deadline = now + 1.5 * dist / speed + APPROACH_EXTRA_S
         self.stall.reset()
-        self.robot.command(target, speed)
+        self._send(target, speed)
 
     def _begin_stop(self, reason: str, fault: bool = False) -> None:
         r = self.run
@@ -588,22 +655,32 @@ class Worker:
         self._finish_run(reason, r.fault, "rest" if ok else "holding")
 
     def _finish_run(self, reason: str, fault: bool, verified: str) -> None:
-        """Close the run's log and settle the state; ``verified`` is the result if torque is confirmed off."""
-        r = self.run
-        torque = self._torque_state()
+        """Settle the state, then close the run's log; ``verified`` is the result if torque is
+        confirmed off. The state comes first so a failing log never strands a holding arm."""
+        r, self.run = self.run, None
+        self._settle(reason, fault)
         if self.owned:
             result = "holding"
-        elif torque != "off":
+        elif self.state == "recovery":
             result = "torque unconfirmed"
         else:
             result = "released" if verified == "holding" else verified   # off, but not a verified return
-        s = self.robot.sample()
-        self.last_run = r.log.close(reason, result, s, self.robot.ticks, r.loops_done)
-        self.run = None
-        self._settle(reason, fault)
+        try:
+            self.last_run = r.log.close(reason, result, self.robot.sample(), self.robot.ticks, r.loops_done)
+        except Exception as e:
+            log.exception("run %s: closing the run log failed", r.id)
+            self.last_run = {"id": r.id, "trajectory": r.plan.traj.name, "loops_completed": r.loops_done,
+                             "stop_reason": reason, "result": result, "log_error": str(e)}
 
     def _settle(self, reason: str, fault: bool) -> None:
         """After motion or a torque-off: recovery unless every motor confirms torque off."""
+        try:
+            self._settle_checked(reason, fault)
+        except Exception as e:
+            log.exception("settling after %s failed", reason)
+            self._enter_recovery(f"{reason}; the torque state could not be read ({e})")
+
+    def _settle_checked(self, reason: str, fault: bool) -> None:
         if self.owned:
             self._enter_recovery(f"{reason}; the return to rest could not be verified and the arm is holding. "
                                  "Retry with stop, or support the arm and release")
@@ -630,9 +707,15 @@ class Worker:
         if request_id is not None and not (isinstance(request_id, str) and REQUEST_ID_RE.match(request_id)):
             raise CommandFailed(400, "request_id: 1-64 letters, digits, '_' or '-'")
         try:
-            if deadline is not None and not time.monotonic() <= float(deadline):
-                raise CommandFailed(408, f"{cmd} expired before the worker reached it; nothing was done")
-            data = fn(**args)
+            if deadline is not None:
+                deadline = float(deadline)
+                if not time.monotonic() <= deadline:
+                    raise CommandFailed(408, f"{cmd} expired before the worker reached it; nothing was done")
+            self._deadline = deadline
+            try:
+                data = fn(**args)
+            finally:
+                self._deadline = None
         except CommandFailed as e:
             self._record(request_id, cmd, {"ok": False, "code": e.code, "error": e.message})
             raise
@@ -698,6 +781,9 @@ class Worker:
         hot = self._temperature_problem(s, FRESH_S)
         if hot:
             raise conflict(f"too hot to start ({hot}); let it cool")
+        away = self._away_from_rest(s)
+        if away:
+            raise conflict(away)
         lim = self.cfg.limits
         try:
             plan = make_plan(traj, self.names, self.robot.limits, s.q, speed, loops, lim.max_speed,
@@ -722,6 +808,13 @@ class Worker:
                             max_bytes=self.cfg.run_log_max_mb * 1e6, min_free_bytes=self.cfg.min_free_mb * 1e6 / 2)
         except OSError as e:
             raise CommandFailed(507, f"cannot write the run log: {e}") from None
+        deadline = self._deadline
+        if deadline is not None and time.monotonic() > deadline:   # the checks above took too long
+            try:
+                runlog.close("the start request expired during the start checks", "not started", s, 0, 0)
+            except Exception:
+                log.exception("run %s: closing the run log failed", rid)
+            raise CommandFailed(408, "run expired during the start checks (slow disk?); nothing was done")
         r = self.run = Run(id=rid, plan=plan, log=runlog)
         self.state, self.fault_text, self.message = "running", None, ""
         self.stall.reset()
@@ -732,10 +825,15 @@ class Worker:
 
         def enable():
             try:
-                self.watchdog_ms = self.robot.read_watchdogs()   # read-only, before torque comes on
-            except Exception as e:
-                log.warning("motor watchdog read failed: %s", e)
-            try:
+                try:
+                    self.watchdog_ms = self.robot.read_watchdogs()   # read-only, before torque comes on
+                except Exception as e:
+                    log.warning("motor watchdog read failed: %s", e)
+                late = self._enable_problem(r, deadline, time.monotonic())   # last look before torque on
+                if late:
+                    r.stop_requested = late
+                    r.cancel.set()
+                    raise RuntimeError(late)
                 self.robot.enable(speed=approach, cancel=r.cancel)
             finally:
                 self._confirm_read()
@@ -744,6 +842,43 @@ class Worker:
         log.info("run %s: %s, loops=%s, speed=%g", rid, traj.name, loops, speed)
         return {"run_id": rid, "trajectory": traj.name, "loops": loops, "speed": speed,
                 "loop_seconds": round(plan.loop_seconds, 3)}
+
+    def _away_from_rest(self, s: Sample) -> Optional[str]:
+        """Why the arm is not at its supported rest pose (a run returns to the pose it started from
+        and releases torque there), or None."""
+        tol = math.radians(self.cfg.robot.rest_tolerance_deg)
+        away = [f"{self.names[i]} {math.degrees(s.q[i]):+.1f}°" for i, rest in self.rest
+                if not abs(s.q[i] - rest) <= tol]
+        if not away:
+            return None
+        return (f"the arm is not at its rest pose ({', '.join(away)}; rest within "
+                f"{self.cfg.robot.rest_tolerance_deg:g}°): a run ends by releasing torque at the pose it started "
+                "from, so it starts only from rest. Put the arm at rest first")
+
+    def _api_lost(self, now: float) -> Optional[str]:
+        if self.api_watchdog and now - self.api_seen > self.cfg.api_grace_s:
+            return f"the API process was silent for {now - self.api_seen:.1f} s"
+        return None
+
+    def _enable_problem(self, r: Run, deadline: Optional[float], now: float) -> Optional[str]:
+        """On the enable thread, just before torque comes on: a reason not to enable, or None."""
+        if r.stop_requested:
+            return r.stop_requested
+        if deadline is not None and now > deadline:
+            return "the start request expired before torque came on"
+        lost = self._api_lost(now)
+        if lost:
+            return lost
+        return self._away_from_rest(self.robot.sample())
+
+    def _watch_enable(self, now: float) -> None:
+        """While enabling: the API must stay alive, or the enable is cancelled."""
+        r = self.run
+        if self.op.name == "enable" and not r.stop_requested:
+            lost = self._api_lost(now)
+            if lost:
+                r.stop_requested = lost
+                r.cancel.set()
 
     def _enable_done(self, _result, err: Optional[BaseException]) -> None:
         r = self.run
@@ -767,8 +902,10 @@ class Worker:
         self._approach(now)
 
     def cmd_stop(self) -> dict:
-        if self.state == "stopping":
+        if self.state == "stopping" and self.op is not None:
             return {"message": "already stopping"}
+        if self.op is None and self._half_settled():
+            self._abandon_run("a stop did not complete")
         if self.state == "running":
             if self.op is not None:   # enabling: cancel it; no waypoint is sent
                 self.run.stop_requested = "stopped by request"
@@ -802,6 +939,8 @@ class Worker:
     def cmd_release(self, confirm: bool = False) -> dict:
         if confirm is not True:
             raise CommandFailed(400, "release drops the arm where it is: support it, then send confirm=true")
+        if self.op is None and self._half_settled():
+            self._abandon_run("a stop did not complete")
         self._need("recovery", during_shutdown=True)
 
         def release():
@@ -905,13 +1044,15 @@ class Worker:
         return self._finish_recording("stopped by request")
 
     # ── shutdown ──
-    def request_shutdown(self) -> None:
-        if self.shutdown_requested:
-            if not self.forced_exit:
-                log.critical("second shutdown request: exiting now; a powered arm is left to its motor "
-                             "watchdogs (J2/J3 drop ~200 ms after commands stop)")
+    def request_shutdown(self, force: bool = False) -> None:
+        """Graceful (SIGTERM, SIGINT; repeating it changes nothing): a run comes to rest first and a
+        holding arm waits for an operator. ``force`` (SIGUSR2, from the daemon on a second stop
+        request) exits now."""
+        if force and not self.forced_exit:
+            log.critical("forced exit: a powered arm is left to its motor watchdogs (J2/J3 drop ~200 ms "
+                         "after commands stop)")
             self.forced_exit = True
-        else:
+        elif not self.shutdown_requested:
             log.info("shutdown requested")
         self.shutdown_requested = True
 
@@ -948,21 +1089,26 @@ class Worker:
         self.state, self.message = "offline", "shut down"
         self.done = True
 
-    def heartbeat(self) -> dict:
-        """What the daemon reads to tell a working worker (wait for it) from a hung one."""
-        return {"pid": os.getpid(), "time": time.time(), "state": self.state, "torque": self.torque,
-                "holding": self.connected and self.torque != "off",
+    def liveness(self) -> dict:
+        """What the daemon gets every LIVENESS_S: proof of life, and whether killing this process
+        could drop the arm (then it never kills it unasked)."""
+        holding = (self.robot.torque_owned or (self.connected and self.torque != "off")
+                   or self.state in ("running", "stopping"))
+        return {"state": self.state, "torque": self.torque, "holding": holding,
                 "loop_age_s": round(time.monotonic() - self.last_step, 3)}
 
 
 class _Monitor(threading.Thread):
-    """Independent of the worker loop: writes the heartbeat file, and logs when the worker loop
+    """Independent of the worker loop: tells the daemon over a pipe that this process is alive and
+    whether it holds the arm (``fd``; None when no daemon started it), and logs when the worker loop
     stops stepping while the arm is powered (the status cannot say so while that loop is stuck)."""
 
-    def __init__(self, worker: Worker, path):
+    def __init__(self, worker: Worker, fd: Optional[int]):
         super().__init__(name="station-monitor", daemon=True)
-        self.worker, self.path = worker, path
+        self.worker, self.fd = worker, fd
         self.stop = threading.Event()
+        if fd is not None:
+            os.set_blocking(fd, False)
 
     def run(self) -> None:
         stalled = False
@@ -977,26 +1123,32 @@ class _Monitor(threading.Thread):
                           age, w.torque, w.robot.tick_age() * 1e3 if w.connected else math.nan)
             elif age <= 1.0:
                 stalled = False
-            if now >= next_write:
-                next_write = now + HEARTBEAT_S
+            if self.fd is not None and now >= next_write:
+                next_write = now + LIVENESS_S
                 try:
-                    tmp = self.path.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(w.heartbeat()))
-                    tmp.replace(self.path)
-                except OSError as e:
-                    log.warning("heartbeat write failed: %s", e)
+                    os.write(self.fd, ipc.encode(w.liveness()))   # one short line: atomic on a pipe
+                except (BlockingIOError, InterruptedError):
+                    pass                                          # the daemon is behind; the next one counts
+                except OSError:
+                    self.fd = None                                # the daemon is gone
+                except Exception:
+                    log.exception("liveness report failed")
 
 
 def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
-          stop: Optional[threading.Event] = None) -> int:
-    """Run the worker until SIGTERM/SIGINT (or until ``stop`` is set, when given: for tests)."""
+          stop: Optional[threading.Event] = None, instance: Optional[str] = None) -> int:
+    """Run the worker until SIGTERM/SIGINT (or until ``stop`` is set, when given: for tests).
+    ``instance`` (default: $MM_STATION_INSTANCE, set by the daemon) is the identity an IPC client
+    must present before it may send commands or heartbeats."""
     cfg.ensure_dirs()
-    lock = open(cfg.run_dir / "worker.lock", "w")
+    instance = os.environ.get(ipc.ENV_INSTANCE, "") if instance is None else instance
+    lock = open(cfg.worker_lock_path, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        log.error("another station worker is running (%s)", cfg.run_dir / "worker.lock")
-        return 1
+        log.error("another worker for this station is running (%s)", cfg.worker_lock_path)
+        lock.close()
+        return ipc.EXIT_LOCKED
     sys.setswitchinterval(0.001)   # the SDK control thread gets the GIL back quickly
     robot = robot or robots.create(cfg.robot)
     server = ipc.Server(cfg.socket_path)
@@ -1005,6 +1157,18 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
 
     def on_message(conn, msg: dict) -> None:
         rid, cmd, args = msg.get("id"), msg.get("cmd"), msg.get("args") or {}
+        if not conn.ready:   # nothing is accepted before this station's API proves who it is
+            given = args.get("instance") if isinstance(args, dict) else None
+            if cmd == "hello" and isinstance(given, str) and hmac.compare_digest(given.encode(), instance.encode()):
+                conn.ready = True
+                server.send(conn, {"type": "reply", "id": rid, "ok": True, "data": {"instance": instance}})
+                server.send(conn, {"type": "status", **worker.status()})
+            else:
+                log.error("refused an IPC client that is not this station's API (cmd %r)", cmd)
+                server.send(conn, {"type": "reply", "id": rid, "ok": False, "code": 403,
+                                   "error": "this is another station's worker"})
+                server.drop(conn)
+            return
         if cmd == "heartbeat":
             worker.api_heartbeat()
             return
@@ -1027,20 +1191,20 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
             server.send(conn, {"type": "reply", "id": rid, "ok": False, "code": 500,
                                "error": f"reply not encodable: {e}"})
 
-    def on_connect(conn) -> None:
-        server.send(conn, {"type": "status", **worker.status()})
-
     if stop is None:
         signal.signal(signal.SIGTERM, lambda *_: worker.request_shutdown())
         signal.signal(signal.SIGINT, lambda *_: worker.request_shutdown())
-    monitor = _Monitor(worker, cfg.run_dir / "worker.heartbeat")
+        signal.signal(signal.SIGUSR2, lambda *_: worker.request_shutdown(force=True))
+    fd = os.environ.get(ipc.ENV_LIVENESS_FD)
+    monitor = _Monitor(worker, int(fd) if fd and stop is None else None)
     monitor.start()
     ppid = os.getppid()
     worker.start()
     period = 1.0 / cfg.loop_hz
-    next_t = time.monotonic()
-    last_parent_check = next_t
-    try:
+
+    def loop() -> None:
+        next_t = time.monotonic()
+        last_parent_check = next_t
         while not worker.done:
             if stop is not None and stop.is_set() and not worker.shutdown_requested:
                 worker.request_shutdown()
@@ -1062,23 +1226,26 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
             if next_t < now:
                 next_t = now
             try:
-                server.poll(max(0.0, next_t - time.monotonic()), on_message, on_connect)   # at least once
+                server.poll(max(0.0, next_t - time.monotonic()), on_message)   # at least once
                 while (remain := next_t - time.monotonic()) > 0:
-                    server.poll(remain, on_message, on_connect)
+                    server.poll(remain, on_message)
             except Exception as e:   # an IPC bug must not end the loop either
                 worker.on_error(e)
                 time.sleep(max(0.0, next_t - time.monotonic()))
-    finally:
-        monitor.stop.set()
-        if worker.connected and robot.torque_owned and not worker.forced_exit:
-            # Leaving without a verified stop (an exception escaped the loop): try the return to rest.
-            log.critical("worker exiting with the arm powered: returning it to rest")
+
+    try:
+        while True:
             try:
-                if robot.stop() and not robot.torque_owned:
-                    robot.disconnect()
-            except Exception:
-                log.exception("return to rest failed")
-        elif worker.connected and not robot.torque_owned:
+                loop()
+                break
+            except BaseException as e:   # whatever left the loop, a held arm keeps it running
+                if worker.forced_exit or not (worker.connected and robot.torque_owned):
+                    raise
+                log.critical("the worker loop was left (%r) with the arm powered: staying up; stop retries "
+                             "the return to rest, release drops the arm", e)
+                worker.on_error(e if isinstance(e, Exception) else RuntimeError(repr(e)))
+    finally:
+        if worker.connected and not robot.torque_owned:
             try:
                 robot.disconnect()
             except Exception:
@@ -1086,10 +1253,7 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
         if worker.connected and robot.torque_owned:
             log.critical("worker exiting while the arm is powered: J2/J3 drop ~200 ms after commands stop")
         server.close()
-        try:
-            (cfg.run_dir / "worker.heartbeat").unlink()
-        except OSError:
-            pass
+        monitor.stop.set()   # last: the daemon sees this process alive until it is done with the arm
         lock.close()
     return 0
 

@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from . import config as config_mod
-from .ipc import AsyncClient, CommandError
+from .ipc import ENV_INSTANCE, AsyncClient, CommandError
 from .robots import urdf_path
 from .runlog import RUN_ID_RE, list_runs
 from .trajectory import DEFAULT_NAME, TrajectoryError, TrajectoryStore, check_name
@@ -91,7 +91,10 @@ class Feed:
 
     def current_sample(self) -> Optional[dict]:
         s = self.sample
-        if s is None or self.silent_s > WORKER_SILENT_S or time.time() - s["t"] > SAMPLE_STALE_S:
+        if s is None:
+            return None
+        if self.silent_s > WORKER_SILENT_S or time.time() - s["t"] > SAMPLE_STALE_S:
+            self.sample = None   # stale once, never served again
             return None
         return s
 
@@ -101,6 +104,8 @@ class Feed:
         if kind == "sample":
             self.sample = msg
         elif kind == "status":
+            if msg.get("state") == "offline" or not (msg.get("robot") or {}).get("connected", False):
+                self.sample = None   # no reading is current without a connection
             old = self.status
             self.status = msg
             if old is None or _status_key(old) != _status_key(msg):
@@ -121,9 +126,11 @@ def _status_key(st: dict) -> str:
     return json.dumps(key, sort_keys=True)
 
 
-def create_app(cfg: config_mod.StationConfig) -> FastAPI:
+def create_app(cfg: config_mod.StationConfig, instance: Optional[str] = None) -> FastAPI:
+    """``instance`` (default: $MM_STATION_INSTANCE, set by the daemon): the worker must name it."""
     feed = Feed()
-    worker = AsyncClient(cfg.socket_path, feed.push, on_disconnect=feed.clear)
+    instance = os.environ.get(ENV_INSTANCE, "") if instance is None else instance
+    worker = AsyncClient(cfg.socket_path, instance, feed.push, on_disconnect=feed.clear)
     cameras = CameraHub(cfg.cameras)
     tickets: dict[str, float] = {}
 
@@ -550,8 +557,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return
 
     threading.Thread(target=watch_parent, daemon=True).start()
-    uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, log_level="warning", ws="websockets-sansio",
-                timeout_graceful_shutdown=2)
+    config = uvicorn.Config(create_app(cfg), host=cfg.host, port=cfg.port, log_level="warning",
+                            ws="websockets-sansio", timeout_graceful_shutdown=2)
+    # Bind first: the app connects to the worker (and starts its heartbeats) only once the port is
+    # ours, so an API that cannot serve never keeps a run alive. bind_socket() exits on failure.
+    sock = config.bind_socket()
+    uvicorn.Server(config).run(sockets=[sock])
     return 0
 
 

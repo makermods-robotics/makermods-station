@@ -18,10 +18,15 @@ Other arms plug in behind `makermods_station.robots.Robot`.
   motors while the worker feeds interpolated trajectory targets, applies the stop rules and
   writes the run log. It counts the control loop's ticks and reports the measured rate.
 - **API server** (FastAPI/uvicorn, `nice +5`) — REST, the WebSocket stream, cameras. It talks to
-  the worker over a Unix socket, so web or camera load cannot stall the control loop. It sends the
-  worker a heartbeat; a run stops (returning to rest) when the API has been silent for
-  `station.api_grace_s` (5 s, longer than an API restart), so a run never goes on with nothing able
-  to stop it.
+  the worker over a Unix socket, so web or camera load cannot stall the control loop. It binds its
+  HTTP port before it connects to the worker, then sends the worker a heartbeat; a run stops
+  (returning to rest) when the API has been silent for `station.api_grace_s` (5 s, longer than an
+  API restart), so a run never goes on with nothing able to stop it.
+
+One daemon per station (per port): a second daemon for the same port, or a new daemon while a
+worker from an earlier one is still running, refuses to start. Each start gets a fresh instance id
+that the API must present to the worker before the worker takes any command or heartbeat from it,
+so stations sharing a runtime directory never talk to each other's worker.
 
 Cameras capture only while someone watches. MJPEG frames are forwarded exactly as the camera
 encoded them (no decode or re-encode); each client gets the newest frame, so slow clients drop
@@ -31,7 +36,7 @@ frames instead of falling behind.
 
 | State | Meaning |
 |---|---|
-| `offline` | not connected, or a motor stopped answering for 0.5 s; reconnects every `station.reconnect_s` (read-only, never enables) |
+| `offline` | not connected, or a motor stopped answering for 0.5 s; reconnects every `station.reconnect_s` (read-only, never enables); a station that went offline from `recovery` comes back in `recovery`, or in `fault` if every motor now reports torque off |
 | `idle` | connected, and every motor's own latest reply says torque off |
 | `recording` | torque off, sampling a hand-guided motion |
 | `running` | phases `enabling`, `approach` (slowly to the first waypoint), `playing` |
@@ -40,15 +45,24 @@ frames instead of falling behind.
 | `recovery` | torque on or unconfirmed outside a run: the return to rest could not be verified (the arm holds), motors did not confirm a torque off, or motors were found holding at connect |
 
 `torque` in the status is `on`, `off` or `unknown`. It is `off` only when every motor has freshly
-reported torque off (the v2 motors report it); an acknowledged disable or the SDK's state alone never
-counts. A motor that still reports torque on, or stops answering, after a stop or release puts the
-station in `recovery`. From `recovery`, `mm stop` retries the return to rest (when this worker's
-session holds the arm) and `mm release --yes` turns torque off where the arm is; neither happens on
-its own.
+reported reset (disabled) mode (the v2 motors report their mode); calibration or any other mode, an
+acknowledged disable, or the SDK's state alone never counts. Old firmware reports no mode: with
+`robot.allow_unreported_torque` such a motor counts as off only after this session saw it acknowledge
+a torque-off (never just after connecting). A motor that still reports torque on, or stops answering, after a stop or release puts the
+station in `recovery`, and so does any internal error that leaves the arm possibly holding. From
+`recovery`, `mm stop` retries the return to rest (when this worker's session holds the arm) and
+`mm release --yes` turns torque off where the arm is; neither happens on its own.
+
+A run starts only from the folded rest pose: shoulder_lift, elbow_flex, wrist_flex and wrist_yaw
+within `robot.rest_tolerance_deg` (5°) of 0 (`robot.rest_pose_deg` overrides it; the pan and the
+wrist roll cannot drop the arm and may sit anywhere). The SDK returns to the
+pose torque came on at and releases torque there, so a run started from a raised pose would end by
+dropping the arm from it; such a start gets 409.
 
 A run stops by itself when its loops are done, when any joint reaches `limits.max_temp_c` (at most
 70 °C; the gripper stops at the SDK's 55 °C) or has no fresh temperature, on any SDK fault, when the
-SDK control loop stops ticking, when the API goes silent, when the run log cannot be written, or
+SDK control loop stops ticking or has paused for more than 100 ms between iterations (even a pause
+that has ended: it is latched and checked before every waypoint), when the API goes silent, when the run log cannot be written, or
 when a joint stalls (commanded away from where it is, not moving, pushing, for 0.5 s; also during
 the approach). It then returns to rest and confirms torque off. Every run writes `runs/<id>.csv`
 (~50 Hz: per joint q, cmd, dq, tau, temp, fault; the stop reason on the last row; it stops growing at
@@ -56,7 +70,8 @@ the approach). It then returns to rest and confirms torque off. Every run writes
 `runs/<id>.json` (summary, peaks, loop rate). No run starts with less than `station.min_free_mb` free.
 
 A recording ends and is saved at `station.max_recording_s`; it is discarded if any joint's reading
-is missing for 0.25 s (power loss), since that would leave a jump in it.
+is missing for 0.25 s (power loss), or if the station took no sample for 0.25 s (a pause), since
+either would leave a jump in it.
 
 ## Install
 
@@ -100,8 +115,11 @@ journalctl --user -u makermods-station -f
 Stopping the daemon (Ctrl-C, `systemctl stop`) returns a running arm to rest and confirms torque off
 before the worker exits. If the arm cannot get to rest it keeps holding and the stop waits, with the
 API still up, until `mm stop` brings it to rest or `mm release --yes` drops it; so the unit has no
-stop timeout. A second Ctrl-C exits at once and leaves a powered arm to its motor watchdogs. The
-daemon kills the worker only when the worker's heartbeat file stops updating (hung or suspended).
+stop timeout. A second Ctrl-C (or `systemctl kill`) forces the exit: the worker exits at once and
+leaves a powered arm to its motor watchdogs, and is killed if it is still running 3 s later. The
+worker tells the daemon every 0.5 s, over a pipe, that it is alive and whether it may be holding the
+arm; without a forced stop the daemon kills it only when those reports have stopped for 10 s (hung
+or suspended) and the last one said it was not holding.
 
 ## CLI
 
@@ -181,8 +199,10 @@ MJPEG or snapshot URL; the token never goes into a URL. The page at `/` takes th
 fragment: `http://host:8700/#token=...`.
 
 A run or record start the worker reaches more than 8 s after the API received it is refused (408),
-so a request that timed out at the API (504) never starts later; its `request_id` tells what
-happened.
+and so is a run whose start checks (disk, run log) take it past that point, so a request that timed
+out at the API (504) never starts later; its `request_id` tells what happened. Just before torque
+comes on the worker checks the deadline, the API heartbeat and the rest pose again, and an enable
+in progress is cancelled when the API goes silent.
 
 ## Trajectories
 
@@ -228,9 +248,13 @@ point staying above its rest height. The gripper holds.
 
 Tests cover the run state machine, stop rules, 409s, recording and playback, the WebSocket stream,
 MJPEG and the client, all against the SDK's simulated motors, plus injected faults: a return to rest
-that fails at shutdown, lost torque-off acknowledgements, a stop during enable, expired start
-commands, feedback loss while idle and while recording, loss of the API process, a stalled control
-loop, a failing run log, invalid trajectories and the camera reconnect race.
+that fails at shutdown, lost torque-off acknowledgements, calibration-mode replies, old firmware
+without an acknowledged torque-off, a stop during enable, expired start commands and slow start
+checks, loss of the API process (also during an enable, and an API that cannot bind its port), a
+stalled control loop and a pause that has already ended, failures while settling a stop, a raised
+start pose, feedback loss while idle, recording and in recovery, a pause while recording, a failing
+run log, invalid and clipped trajectories, a silent worker that holds the arm (never killed unless
+forced), overlapping stations, expired tickets and the camera reconnect and exit races.
 
 Tested on a Maker Arm v2 on a Jetson Orin (2026-11-29): read-only idle (every motor reporting
 torque off, watchdogs read back as J1/J4-J6 1000 ms, J2/J3 200 ms, gripper 300 ms), the default
