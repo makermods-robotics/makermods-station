@@ -230,6 +230,7 @@ that fails at shutdown, lost torque-off acknowledgements, a stop during enable, 
 commands, feedback loss while idle and while recording, loss of the API process, a stalled control
 loop, a failing run log, invalid trajectories and the camera reconnect race.
 
-Tested on a Maker Arm v2 on a Jetson Orin (2026-11-29): read-only idle, the default trajectory at
-speed 0.5, stop from the CLI, the temperature stop (limit lowered for the test), a stop on daemon
-shutdown, and recording plus playback.
+Tested on a Maker Arm v2 on a Jetson Orin (2026-11-29): read-only idle (every motor reporting
+torque off, watchdogs read back as J1/J4-J6 1000 ms, J2/J3 200 ms, gripper 300 ms), the default
+trajectory at speed 0.5 (187 Hz control loop), stop from the CLI, and a stop on daemon shutdown,
+each ending at rest with torque confirmed off.
