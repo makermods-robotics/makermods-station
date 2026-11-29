@@ -207,7 +207,7 @@ class Recorder:
         self.name = check_name(name)
         self.joints = list(joints)
         self.started = time.monotonic()
-        self.last = self.started   # monotonic time of the latest add(), sample kept or not
+        self.last = self.started   # monotonic time of the latest usable (finite) sample
         self.created = now_iso()
         self.min_dt = min_dt
         self.t: list[float] = []
@@ -215,10 +215,10 @@ class Recorder:
         self.gaps = 0   # samples skipped because a joint had no reading
 
     def add(self, now: float, q: list[float]) -> None:
-        self.last = now
         if not all(math.isfinite(v) for v in q):
             self.gaps += 1
             return
+        self.last = now
         t = now - self.started
         if self.t and t - self.t[-1] < self.min_dt:
             return
@@ -268,6 +268,30 @@ class Plan:
 MAX_LOOPS = 1_000_000_000
 
 
+def wrap_speed(t: list[float], col: list[float], window: float) -> float:
+    """Fastest command step across the loop wrap, in units per trajectory second: playback samples
+    the trajectory every ``window`` (trajectory seconds), so one step goes from ``T - window + s`` to
+    ``s`` for some s in [0, window] (T = the duration). That difference is piecewise linear in s,
+    so its extremes lie at s = 0, s = window, or where either end crosses a sample."""
+    T = t[-1]
+    if window >= T:
+        return math.inf
+    ss = {0.0, window}
+    ss.update(x for x in t if x <= window)
+    ss.update(x - (T - window) for x in t if x >= T - window)
+
+    def at(x: float) -> float:
+        if x <= 0:
+            return col[0]
+        if x >= T:
+            return col[-1]
+        k = bisect.bisect_right(t, x)
+        a = (x - t[k - 1]) / (t[k] - t[k - 1])
+        return col[k - 1] + (col[k] - col[k - 1]) * a
+
+    return max(abs(at(s) - at(T - window + s)) for s in ss) / window
+
+
 def make_plan(traj: Trajectory, joint_names: list[str], limits: list[tuple[float, float]], start: list[float],
               speed: float, loops: Optional[int], max_speed: float, max_joint_speed: float,
               command_period: float) -> Plan:
@@ -275,10 +299,9 @@ def make_plan(traj: Trajectory, joint_names: list[str], limits: list[tuple[float
 
     The samples are clipped to the limits first and playback interpolates those, so every segment
     between consecutive clipped samples, scaled by ``speed``, must stay under ``max_joint_speed``.
-    The end loops straight back to the start only when that step is under SEAMLESS_DEG and, taken
-    within one worker command interval (``command_period``, s) together with the neighbouring
-    segments, also under the speed limit; otherwise the arm moves back to the start at the approach
-    speed between loops."""
+    The end loops straight back to the start only when that step is under SEAMLESS_DEG and every
+    command step that can straddle the wrap (see wrap_speed) is under the speed limit; otherwise the
+    arm moves back to the start at the approach speed between loops."""
     if not (isinstance(speed, (int, float)) and not isinstance(speed, bool) and math.isfinite(speed)
             and 0 < speed <= max_speed):
         raise TrajectoryError(f"speed must be in (0, {max_speed:g}]")
@@ -317,14 +340,8 @@ def make_plan(traj: Trajectory, joint_names: list[str], limits: list[tuple[float
         raise TrajectoryError(f"{traj.joints[c]} would reach {math.degrees(peak * speed):.0f} deg/s at speed {speed:g} "
                               f"(t = {t[i]:.3f} s), above the {math.degrees(max_joint_speed):.0f} deg/s limit; "
                               f"use speed <= {max_joint_speed / peak:.2f}")
-    # The wrap from the last sample to the first lands within one command interval, next to the
-    # end of the last segment and the start of the first.
-    seamless = True
-    for col in cols:
-        d = abs(col[0] - col[-1])
-        edges = max(abs(col[-1] - col[-2]) / (t[-1] - t[-2]), abs(col[1] - col[0]) / (t[1] - t[0])) * speed
-        if d > math.radians(SEAMLESS_DEG) or d / command_period + edges > max_joint_speed:
-            seamless = False
+    seamless = all(abs(col[0] - col[-1]) <= math.radians(SEAMLESS_DEG)
+                   and wrap_speed(t, col, command_period * speed) * speed <= max_joint_speed for col in cols)
     clipped = Trajectory(name=traj.name, joints=list(traj.joints), t=list(t), q=[list(row) for row in zip(*cols)],
                          source=traj.source, created=traj.created)
     return Plan(traj=clipped, index=index, hold=list(start), speed=float(speed), loops=loops, limits=list(limits),

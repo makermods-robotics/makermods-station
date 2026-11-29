@@ -125,6 +125,17 @@ def test_a_step_at_the_wrap_is_not_seamless():
     assert make_plan(closed, NAMES, LIMITS, REST, 1.0, 1, 1.5, math.radians(60)).seamless
 
 
+def test_the_wrap_checks_every_segment_within_one_command_interval():
+    """Short plateaus at both ends hide the steep segments next to them; the steps that straddle
+    the wrap reach 112 deg/s across one 10 ms interval."""
+    d, base = math.radians, math.radians(30)
+    t = [0.0, 0.001, 0.011, 0.5, 0.989, 0.999, 1.0]
+    q = [[base], [base], [base - d(0.3)], [base], [base], [base + d(0.85)], [base + d(0.85)]]
+    tr = Trajectory(name="plateaus", joints=["elbow_flex"], t=t, q=q)
+    assert not make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, d(90)).seamless
+    assert make_plan(tr, NAMES, LIMITS, REST, 1.0, 1, 1.5, d(113)).seamless
+
+
 def test_overflowing_durations_are_refused_before_a_run():
     with pytest.raises(TrajectoryError, match="at most"):
         Trajectory(name="a", joints=["x"], t=[0.0, 1e308, 1.7e308], q=[[0], [0], [0]])
