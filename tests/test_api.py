@@ -1,0 +1,179 @@
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from makermods_station.api import create_app
+from makermods_station.client import StationClient, StationError
+from makermods_station.video import LINGER_S, TEST_JPEG
+from makermods_station.worker import serve
+
+
+@pytest.fixture
+def stack(cfg, robot, store):
+    stop = threading.Event()
+    t = threading.Thread(target=serve, args=(cfg, robot, stop), daemon=True)
+    t.start()
+    with TestClient(create_app(cfg)) as client:
+        deadline = time.monotonic() + 10
+        while client.get("/v1/status").json().get("state") != "idle":
+            assert time.monotonic() < deadline, client.get("/v1/status").json()
+            time.sleep(0.05)
+        yield client
+    stop.set()
+    t.join(timeout=20)
+
+
+def wait_state(client, state, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = client.get("/v1/status").json()
+        if st["state"] == state:
+            return st
+        time.sleep(0.05)
+    raise AssertionError(st)
+
+
+def test_status_state_and_conflicts(stack):
+    st = stack.get("/v1/status").json()
+    assert st["state"] == "idle" and st["robot"]["joints"][2] == "elbow_flex" and st["api"]["worker_connected"]
+    joints = stack.get("/v1/state").json()["joints"]
+    assert [j["name"] for j in joints][-1] == "gripper" and joints[0]["temp"] == 30.0
+    assert stack.post("/v1/stop").status_code == 409
+    assert stack.post("/v1/record/stop").status_code == 409
+    assert stack.post("/v1/run", json={"trajectory": "missing"}).status_code == 404
+    assert stack.post("/v1/run", json={"speed": -1}).status_code == 422
+    r = stack.post("/v1/run", json={"trajectory": "short", "loops": None, "speed": 1.0})
+    assert r.status_code == 200, r.text
+    again = stack.post("/v1/run", json={"trajectory": "short"})
+    assert again.status_code == 409 and "running" in again.json()["detail"]
+    assert stack.post("/v1/record/start", json={"name": "x"}).status_code == 409
+    assert stack.post("/v1/stop").status_code == 200
+    st = wait_state(stack, "idle")
+    assert st["last_run"]["result"] == "rest"
+    runs = stack.get("/v1/runs").json()
+    assert runs[0]["id"] == r.json()["run_id"] and runs[0]["stop_reason"] == "stopped by request"
+    csv = stack.get(f"/v1/runs/{runs[0]['id']}.csv")
+    assert csv.status_code == 200 and csv.text.startswith("t,wall_time,loop_index")
+    assert stack.get("/v1/runs/../../etc/passwd.csv").status_code == 404
+
+
+def test_stream_rates_and_status_push(stack):
+    with stack.websocket_connect("/v1/stream?rate=20") as ws:
+        first = ws.receive_json()
+        assert first["type"] == "status" and first["state"] == "idle"
+        counts, t0 = {}, time.monotonic()
+        while time.monotonic() - t0 < 2.0:
+            m = ws.receive_json()
+            counts[m["type"]] = counts.get(m["type"], 0) + 1
+            if m["type"] == "joints":
+                assert len(m["q"]) == 7 and len(m["tau"]) == 7
+        assert 30 <= counts["joints"] <= 44
+        assert 1 <= counts["telemetry"] <= 3
+        stack.post("/v1/record/start", json={"name": "streamed"})
+        for _ in range(200):
+            m = ws.receive_json()
+            if m["type"] == "status" and m["state"] == "recording":
+                break
+        else:
+            raise AssertionError("no status push for recording")
+        stack.post("/v1/record/stop")
+
+
+def test_stream_rejects_bad_rate(stack):
+    from starlette.websockets import WebSocketDisconnect
+    with pytest.raises(WebSocketDisconnect):
+        with stack.websocket_connect("/v1/stream?rate=500") as ws:
+            ws.receive_json()
+
+
+def test_trajectories(stack):
+    names = [t["name"] for t in stack.get("/v1/trajectories").json()]
+    assert names == ["default", "short"]
+    assert stack.get("/v1/trajectories/default").json()["duration"] == pytest.approx(8.0)
+    assert stack.delete("/v1/trajectories/default").status_code == 409
+    assert stack.delete("/v1/trajectories/short").status_code == 200
+    assert stack.get("/v1/trajectories/short").status_code == 404
+
+
+def test_cameras(stack):
+    cams = stack.get("/v1/cameras").json()
+    assert cams[0]["id"] == "test" and cams[0]["active"] is False
+    snap = stack.get("/v1/cameras/test/snapshot.jpg")
+    assert snap.status_code == 200 and snap.content[:2] == b"\xff\xd8"
+    assert stack.get("/v1/cameras/nope/snapshot.jpg").status_code == 404
+
+
+@pytest.fixture
+def live(cfg, robot, store):
+    """Worker plus the API on a real uvicorn server (the test client cannot read endless responses)."""
+    import uvicorn
+    stop = threading.Event()
+    wt = threading.Thread(target=serve, args=(cfg, robot, stop), daemon=True)
+    wt.start()
+    server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=0, log_level="warning",
+                                          ws="websockets-sansio"))
+    st = threading.Thread(target=server.run, daemon=True)
+    st.start()
+    while not server.started:
+        time.sleep(0.02)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    client = StationClient(f"127.0.0.1:{port}")
+    deadline = time.monotonic() + 10
+    while client.status().get("state") != "idle":
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    yield client
+    server.should_exit = True
+    st.join(timeout=10)
+    stop.set()
+    wt.join(timeout=20)
+
+
+def test_mjpeg_forwards_frames_and_stops_the_camera(live):
+    import urllib.request
+    with urllib.request.urlopen(live.url + "/v1/cameras/test/mjpeg", timeout=5) as r:
+        assert r.headers["Content-Type"].startswith("multipart/x-mixed-replace")
+        buf = b""
+        while buf.count(b"--frame") < 4:
+            buf += r.read1(65536)
+        assert live.cameras()[0]["active"] is True
+    assert TEST_JPEG in buf
+    time.sleep(LINGER_S + 1.0)
+    assert live.cameras()[0]["active"] is False
+
+
+def test_client_round_trip(live):
+    assert live.status()["state"] == "idle"
+    assert live.snapshot("test")[:2] == b"\xff\xd8"
+    msgs = []
+    for m in live.stream(rate=50):
+        msgs.append(m)
+        if sum(x["type"] == "joints" for x in msgs) >= 10:
+            break
+    assert msgs[0]["type"] == "status"
+    live.record_start("viaclient")
+    with pytest.raises(StationError) as e:
+        live.run("short")
+    assert e.value.status == 409
+    time.sleep(0.2)
+    assert live.record_stop()["name"] == "viaclient"
+    assert any(t["name"] == "viaclient" for t in live.trajectories())
+
+
+def test_urdf_and_meshes(stack):
+    urdf = stack.get("/v1/robot/urdf").text
+    assert 'filename="meshes/' in urdf and "../" not in urdf
+    name = urdf.split('filename="meshes/')[1].split('"')[0]
+    mesh = stack.get(f"/v1/robot/meshes/{name}")
+    assert mesh.status_code == 200 and len(mesh.content) > 1000
+    assert stack.get("/v1/robot/meshes/..%2F..%2Fsecret").status_code == 404
+
+
+def test_token(cfg, robot, store):
+    cfg.token = "s3cret"
+    with TestClient(create_app(cfg)) as client:
+        assert client.get("/v1/status").status_code == 401
+        assert client.get("/v1/status", headers={"Authorization": "Bearer s3cret"}).status_code == 200
+        assert client.get("/v1/status?token=s3cret").status_code == 200

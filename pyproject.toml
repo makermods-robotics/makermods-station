@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "makermods-station"
+version = "0.1.0"
+description = "Station daemon for a robot arm: joint state, cameras, trajectory runs and recordings over HTTP"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "maker-arm",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "websockets>=13",
+  "pyyaml",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx"]
+
+[project.scripts]
+mm = "makermods_station.cli:main"
+mm-daemon = "makermods_station.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning:starlette.*", "ignore::DeprecationWarning:fastapi.*"]

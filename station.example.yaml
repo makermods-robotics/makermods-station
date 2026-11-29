@@ -1,0 +1,46 @@
+# makermods-station configuration. Copy to station.yaml and adjust.
+station:
+  host: 0.0.0.0              # LAN and tailnet
+  port: 8700
+  token: null                # set a string to require "Authorization: Bearer <token>" (or ?token=)
+  data_dir: ~/.local/share/makermods-station   # runs/ and trajectories/
+  loop_hz: 100               # worker loop: trajectory feed, stop checks, state publish
+  idle_hz: 100               # torque-off reads; a 7-motor read takes ~11 ms, so ~85 Hz in practice
+  log_hz: 50                 # per-run CSV rows
+
+robot:
+  type: maker_arm
+  profile: maker_arm_v2      # Maker Arm v2 (RS10P on J2/J3)
+  backend: gs_usb            # mock: simulated motors
+  port: gs_usb:0027002E4146570520313238
+
+limits:
+  max_temp_c: 70             # stop a run when any joint reaches this
+  temp_exempt: [gripper]     # the gripper keeps the SDK's own 55 °C limit
+  max_speed: 1.5             # largest playback speed factor
+  max_joint_speed_deg_s: 90  # refuse a run whose trajectory is faster than this
+  approach_speed_deg_s: 20   # move to the first waypoint
+  approach_tolerance_deg: 3
+
+stall:
+  enabled: true
+  error_deg: 7               # commanded minus measured
+  velocity_deg_s: 2.5        # while barely moving
+  torque_nm: 0.5             # and pushing
+  persistence_s: 0.5
+  exclude: [gripper]
+
+# Cameras by USB port (the two KD-USB cameras have identical by-id names).
+cameras:
+  - id: wrist
+    name: Maker Arm wrist
+    device: /dev/v4l/by-path/platform-141e0000.pcie-pci-0007:01:00.0-usb-0:4:1.0-video-index0
+    width: 640
+    height: 480
+    fps: 30
+  - id: scene
+    name: Scene (both arms)
+    device: /dev/v4l/by-path/platform-141e0000.pcie-pci-0007:01:00.0-usb-0:2:1.0-video-index0
+    width: 640
+    height: 480
+    fps: 30

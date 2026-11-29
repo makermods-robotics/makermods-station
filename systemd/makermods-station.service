@@ -1,0 +1,17 @@
+[Unit]
+Description=makermods-station daemon (arm worker + API)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/makermods-station
+ExecStart=%h/makermods-station/.venv/bin/mm-daemon --config %h/makermods-station/station.yaml
+# The worker returns a running arm to rest before exiting.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
