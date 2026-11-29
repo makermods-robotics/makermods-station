@@ -1,0 +1,11 @@
+[Unit]
+Description=makermods-station API server
+PartOf=makermods-station.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/makermods-station
+ExecStart=%h/makermods-station/.venv/bin/mm-api --config %h/makermods-station/station.yaml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10

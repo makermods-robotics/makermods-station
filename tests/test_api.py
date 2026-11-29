@@ -224,7 +224,7 @@ def test_api_loss_stops_a_run(cfg, robot, store):
     t.start()
     try:
         deadline = time.monotonic() + 10
-        while not cfg.socket_path.exists():
+        while not cfg.identity_path.exists():
             assert time.monotonic() < deadline
             time.sleep(0.05)
         sock = socket.socket(socket.AF_UNIX)
@@ -237,7 +237,9 @@ def test_api_loss_stops_a_run(cfg, robot, store):
                 if m.get("type") == "status":
                     return m
 
-        f.write(b'{"id": 0, "cmd": "hello", "args": {"instance": ""}}\n')
+        ident = json.loads(cfg.identity_path.read_text())
+        hello = {"id": 0, "cmd": "hello", "args": {k: ident[k] for k in ("instance", "robot", "profile", "backend")}}
+        f.write(json.dumps(hello).encode() + b"\n")
         f.flush()
         while status()["state"] != "idle":
             assert time.monotonic() < deadline
@@ -297,26 +299,64 @@ def test_an_expired_ticket_cannot_reopen_the_stream(cfg, robot, store, monkeypat
         t.join(timeout=20)
 
 
-def test_an_api_never_uses_another_stations_worker(cfg, robot, store, monkeypatch):
-    """A worker with another instance id: the API never reports it, sends it no command, and its
-    heartbeats never count."""
+def test_a_mock_api_never_commands_a_hardware_worker(cfg, robot, store, monkeypatch):
+    """The worker runs the hardware config; the API restarts with a config changed to simulated
+    motors. It never uses that worker, and the worker refuses it even with the right instance."""
+    import copy
+    import json
+    import socket
     from makermods_station.worker import Worker
     beats = []
     real = Worker.api_heartbeat
     monkeypatch.setattr(Worker, "api_heartbeat", lambda self: beats.append(1) or real(self))
+    hw = copy.deepcopy(cfg)
+    hw.robot.backend = "gs_usb"          # what the worker was started with (its motors simulated here)
     stop = threading.Event()
-    t = threading.Thread(target=serve, args=(cfg, robot, stop), kwargs={"instance": "hardware"}, daemon=True)
+    t = threading.Thread(target=serve, args=(hw, robot, stop), daemon=True)
     t.start()
     try:
-        with TestClient(create_app(cfg, instance="other")) as client:
+        deadline = time.monotonic() + 10
+        while not cfg.identity_path.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        ident = json.loads(cfg.identity_path.read_text())
+        assert ident["backend"] == "gs_usb" and ident["instance"]
+        with TestClient(create_app(cfg)) as client:
             time.sleep(2.0)
             st = client.get("/v1/status").json()
             assert st["state"] == "unavailable" and st["api"]["worker_connected"] is False
-            assert client.post("/v1/run", json={"trajectory": "short"}).status_code == 503
-        assert beats == []
+            assert "another robot" in st["message"]
+            r = client.post("/v1/run", json={"trajectory": "short"})
+            assert r.status_code == 503
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(ident["socket"])
+        f = sock.makefile("rwb")
+        forged = {"id": 0, "cmd": "hello", "args": {"instance": ident["instance"], "robot": "maker_arm",
+                                                    "profile": ident["profile"], "backend": "mock"}}
+        f.write(json.dumps(forged).encode() + b"\n" + b'{"cmd": "heartbeat"}\n{"id": 1, "cmd": "run", "args": {}}\n')
+        f.flush()
+        reply = json.loads(f.readline())
+        assert reply["ok"] is False and reply["code"] == 403 and "backend" in reply["error"]
+        assert f.readline() == b""       # dropped
+        sock.close()
+        assert beats == [] and not any(m.enabled for m in robot.sim.motors.values())
     finally:
         stop.set()
         t.join(timeout=20)
+
+
+def test_an_empty_or_missing_identity_is_never_used(cfg, robot, store):
+    from makermods_station import ipc
+    with pytest.raises(ValueError):
+        serve(cfg, robot, threading.Event(), instance="")
+    cfg.identity_path.write_text('{"instance": "", "socket": "/nonexistent", "robot": "maker_arm", '
+                                 '"profile": "maker_arm_v2", "backend": "mock"}')
+    with pytest.raises(ValueError, match="instance"):
+        ipc.read_identity(cfg.identity_path)
+    with TestClient(create_app(cfg)) as client:
+        time.sleep(1.5)
+        st = client.get("/v1/status").json()
+        assert st["state"] == "unavailable" and "without instance" in st["message"]
 
 
 def test_an_api_that_cannot_bind_never_reaches_the_worker(cfg, robot, store, monkeypatch, tmp_path):
@@ -338,7 +378,7 @@ def test_an_api_that_cannot_bind_never_reaches_the_worker(cfg, robot, store, mon
     t.start()
     try:
         deadline = time.monotonic() + 10
-        while not cfg.socket_path.exists():
+        while not cfg.identity_path.exists():
             assert time.monotonic() < deadline
             time.sleep(0.05)
         f = tmp_path / "api.yaml"

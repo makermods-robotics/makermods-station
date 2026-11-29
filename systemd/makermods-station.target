@@ -1,0 +1,6 @@
+[Unit]
+Description=makermods-station (arm worker + API)
+Wants=makermods-station-worker.service makermods-station-api.service
+
+[Install]
+WantedBy=default.target

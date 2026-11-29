@@ -214,6 +214,8 @@ def cmd_release(c: StationClient, a) -> int:
         print("release turns torque off where the arm is: it DROPS unless supported. "
               "Support it, then run `mm release --yes`.", file=sys.stderr)
         return 2
+    print("WARNING: turning torque off where the arm is. It DROPS unless someone is supporting it.",
+          file=sys.stderr)
     print(c.release()["message"])
     return 0
 

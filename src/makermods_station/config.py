@@ -102,14 +102,14 @@ class StationConfig:
         return self.run_dir / f"worker-{self.port}.sock"
 
     @property
-    def lock_path(self) -> Path:
-        """Held by the daemon for its lifetime: a second daemon for the same station refuses to start."""
-        return self.run_dir / f"station-{self.port}.lock"
+    def worker_lock_path(self) -> Path:
+        """Held by the worker for its lifetime: one worker per station."""
+        return self.run_dir / f"worker-{self.port}.lock"
 
     @property
-    def worker_lock_path(self) -> Path:
-        """Held by the worker (it may outlive a killed daemon)."""
-        return self.run_dir / f"worker-{self.port}.lock"
+    def identity_path(self) -> Path:
+        """Written by the running worker: its socket, instance id and robot backend, for the API."""
+        return self.run_dir / f"worker-{self.port}.json"
 
     @property
     def run_dir(self) -> Path:

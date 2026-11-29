@@ -9,11 +9,16 @@ helper thread so state keeps streaming while they work. Commands and state go ov
 States: offline (no connection to the robot; retried read-only), idle (every motor reports torque
 off), recording (torque off, sampling a hand-guided motion), running (phases enabling, approach,
 playing), stopping (returning to rest), fault (torque off, a fault to acknowledge), recovery (torque
-on or unconfirmed outside a run: a return to rest that could not be verified, a torque-off the
-motors did not confirm, or motors found holding: stop retries, release drops the arm).
+on or unconfirmed outside a run: the arm could not be verified at rest, a torque-off the motors did
+not confirm, or motors found holding: stop retries, release drops the arm).
 
+Torque goes off only at the folded rest pose: every stop drives the arm to ``robot.rest_pose_deg``
+and releases only when a fresh reading has every rest joint within ``robot.rest_tolerance_deg``.
 Torque counts as off only when every motor's own latest reply reports reset (disabled) mode;
 nothing else (the SDK's lifecycle, an acknowledged disable, any other mode) is taken as proof.
+
+SIGTERM / SIGINT stop gracefully: a run comes to rest first, and a held arm waits for an operator.
+Nothing here ever exits while the arm may be holding unless the process is killed.
 """
 
 from __future__ import annotations
@@ -22,11 +27,11 @@ import argparse
 import collections
 import faulthandler
 import fcntl
-import hmac
 import logging
 import math
 import os
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -50,7 +55,6 @@ TEMP_STALE_S = 0.5       # running: no fresh temperature from a joint for this l
 APPROACH_EXTRA_S = 3.0   # time allowed beyond distance / approach speed
 SHUTDOWN_NOTE_S = 15.0   # how often a shutdown waiting on a holding arm says so
 REQUESTS_KEPT = 200      # outcomes of commands sent with a request_id
-LIVENESS_S = 0.5         # how often the worker tells the daemon it is alive (and whether it holds)
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 READ_STATES = ("idle", "recording", "fault", "recovery")
 
@@ -84,6 +88,31 @@ class _Op:
             self.error = e
         finally:
             self.finished.set()
+
+
+class EnableGate(threading.Event):
+    """The ``cancel`` event handed to the robot's enable(), which checks it before every enable
+    frame. It also counts as set once ``check()`` gives a reason (the request deadline, the API
+    lease, the arm off its rest pose), so those hold at the moment torque comes on."""
+
+    def __init__(self):
+        super().__init__()
+        self.check: Callable[[], Optional[str]] = lambda: None
+        self.reason: Optional[str] = None
+
+    def cancel(self, reason: str) -> None:
+        if self.reason is None:
+            self.reason = reason
+        self.set()
+
+    def is_set(self) -> bool:
+        if super().is_set():
+            return True
+        reason = self.check()
+        if reason:
+            self.cancel(reason)
+            return True
+        return False
 
 
 class StallWatch:
@@ -133,7 +162,7 @@ class Run:
     stop_requested: Optional[str] = None
     stop_reason: Optional[str] = None
     fault: bool = False
-    cancel: threading.Event = field(default_factory=threading.Event)   # aborts an enable in progress
+    cancel: EnableGate = field(default_factory=EnableGate)   # aborts an enable in progress
     started: float = field(default_factory=time.monotonic)
 
 
@@ -162,6 +191,7 @@ class Worker:
         self.sample: Optional[Sample] = None
         self.stall = StallWatch(cfg.stall, self.names)
         self.rest = self._rest_pose()
+        self.rest_tol = math.radians(cfg.robot.rest_tolerance_deg)
         self.watchdog_ms: dict[str, Optional[float]] = {}
         self.control_stall: Optional[str] = None
         self.api_watchdog = False         # serve() turns it on: a run needs the API process alive
@@ -171,7 +201,6 @@ class Worker:
         self.loop_hz = 0.0
         self.worker_hz = 0.0
         self.gap_ms = 0.0
-        self.last_step = time.monotonic()
         self._reads = 0
         self._steps = 0
         self._ticks0 = 0
@@ -189,17 +218,23 @@ class Worker:
         self._deadline: Optional[float] = None    # of the start command being handled
         self._recovery_pending: Optional[str] = None   # recovery that went offline: kept until torque is off
         self.shutdown_requested = False
-        self.forced_exit = False
+        self.waiting = False             # shutting down, but the arm may hold: waiting for an operator
         self.done = False
 
-    def _rest_pose(self) -> list[tuple[int, float]]:
-        """(joint index, rad) of the supported rest pose a run must start from."""
+    def _rest_pose(self) -> dict[str, float]:
+        """The folded pose (rad) a run starts from and every stop returns to before torque off."""
         own = self.cfg.robot.rest_pose_deg
         pose = {n: math.radians(v) for n, v in own.items()} if own is not None else dict(self.robot.rest_pose)
         unknown = [n for n in pose if n not in self.names]
         if unknown:
             raise ValueError(f"robot.rest_pose_deg: {unknown} are not joints of this robot ({self.names})")
-        return [(self.names.index(n), q) for n, q in pose.items()]
+        tol = math.radians(self.cfg.robot.rest_tolerance_deg)
+        for n, q in pose.items():
+            lo, hi = self.robot.limits[self.names.index(n)]
+            if abs(min(hi, max(lo, q)) - q) > tol:
+                raise ValueError(f"robot.rest_pose_deg: {n} {math.degrees(q):g}° is more than "
+                                 f"{math.degrees(tol):g}° outside its limits; the arm could never be released there")
+        return pose
 
     # ── helpers ──
     def _start_op(self, name: str, fn: Callable[[], Any], done: Callable[[Any, Optional[BaseException]], None]) -> None:
@@ -276,6 +311,15 @@ class Worker:
         self.message = ""
         log.info("robot connected (%s, %d joints); motor watchdogs (ms): %s", self.robot.type, len(self.names),
                  self.watchdog_ms)
+        try:
+            self._after_connect()
+        except Exception as e:   # the motors may be powered: never offline, where stop and release are refused
+            log.exception("checking the motors after connecting failed")
+            self._recovery_pending = None
+            self._enter_recovery(f"checking the motors after connecting failed ({e}); they may be holding. "
+                                 "Support the arm, then release; or cut motor power")
+
+    def _after_connect(self) -> None:
         self.sample = self.robot.sample()
         torque = self._torque_state()
         pending, self._recovery_pending = self._recovery_pending, None
@@ -360,7 +404,6 @@ class Worker:
     # ── the loop ──
     def step(self, now: Optional[float] = None) -> None:
         now = time.monotonic() if now is None else now
-        self.last_step = now
         self._steps += 1
         op = self.op
         if op is not None and op.finished.is_set():
@@ -383,8 +426,6 @@ class Worker:
                 else:
                     self._check_torque_off(now, s)
         if self.connected:
-            if self.run is not None and self.state == "running" and self.op is not None:
-                self._watch_enable(now)
             if self.owned and self.op is None:
                 self._check_control(now)
             if self.run is not None and self.state == "running" and self.op is None:
@@ -418,9 +459,12 @@ class Worker:
                 self._begin_stop(reason, fault=True)
             elif self.run is not None and self.state == "running":
                 self.run.stop_requested = self.run.stop_requested or reason
-                self.run.cancel.set()
+                self.run.cancel.cancel(self.run.stop_requested)
             elif self.op is None and self._half_settled():
                 self._abandon_run(reason)
+            elif self.connected and self.state == "offline":
+                self._enter_recovery(f"{reason}; the motors may be holding. Support the arm, then release; "
+                                     "or cut motor power")
         except Exception:
             log.exception("could not settle after an internal error")
             self._abandon_run(reason)
@@ -478,16 +522,26 @@ class Worker:
             if faulted:
                 self.state, self.fault_text = "fault", faulted
         elif self.state == "recording":
-            stale = [n for n, a in zip(self.names, s.feedback_age) if not a < RECORD_GAP_S]
-            paused = now - self.recorder.last
-            if stale:
-                self._abort_recording(f"no reading from {', '.join(stale)} for {RECORD_GAP_S:g} s")
-            elif paused > RECORD_GAP_S:   # fresh readings now, but nothing sampled in between
-                self._abort_recording(f"no sample for {paused:.2f} s (the station paused)")
-            elif self.recorder.elapsed >= self.cfg.max_recording_s:
-                self._finish_recording(f"reached the {self.cfg.max_recording_s:g} s limit")
-            else:
-                self.recorder.add(now, s.q)
+            gap = self._recording_gap(now, s)
+            if gap:
+                self._abort_recording(gap)
+                return
+            self.recorder.add(now, s.q)
+            if self.recorder.elapsed >= self.cfg.max_recording_s:
+                try:
+                    self._finish_recording(f"reached the {self.cfg.max_recording_s:g} s limit")
+                except CommandFailed as e:
+                    log.warning("%s", e.message)
+
+    def _recording_gap(self, now: float, s: Sample) -> Optional[str]:
+        """Why the recording has a hole (a joint without readings, or no usable sample for a while), or None."""
+        stale = [n for n, a in zip(self.names, s.feedback_age) if not a < RECORD_GAP_S]
+        if stale:
+            return f"no reading from {', '.join(stale)} for {RECORD_GAP_S:g} s"
+        paused = now - self.recorder.last
+        if paused > RECORD_GAP_S:   # fresh readings now, but nothing usable sampled in between
+            return f"no usable sample for {paused:.2f} s"
+        return None
 
     def _check_control(self, now: float) -> None:
         """While the SDK holds the arm its control loop must keep running: without commands the
@@ -508,14 +562,15 @@ class Worker:
                 self.fault_text = f"{self.fault_text}; {self.control_stall}"
 
     def _send(self, q: list[float], speed: float) -> bool:
-        """A waypoint, unless the control loop paused since the last check: then the run stops."""
-        overrun = self.robot.take_overrun()
-        if overrun:
-            self._control_stalled(f"control loop paused: {overrun * 1e3:.0f} ms between iterations")
-            self._begin_stop(self.control_stall, fault=True)
-            return False
-        self.robot.command(q, speed)
-        return True
+        """A waypoint, unless the control loop paused since the last check (decided by the robot
+        atomically with the submission): then nothing is sent and the run stops."""
+        refused = self.robot.command(q, speed)
+        if refused is None:
+            return True
+        if refused.startswith("control loop"):
+            self._control_stalled(refused)
+        self._begin_stop(self.control_stall or refused, fault=True)
+        return False
 
     def _rates(self, now: float) -> None:
         dt = now - self._rate_t
@@ -637,28 +692,30 @@ class Worker:
         r.stop_reason, r.fault = reason, fault
         r.phase = "returning"
         self.state = "stopping"
+        self._start_op("stop", self._park, self._stop_done)
 
-        def stop():
-            try:
-                return self.robot.stop()
-            finally:
-                self._confirm_read()
+    def _park(self) -> Optional[str]:
+        """On an op thread: to the folded rest pose, torque off only if verified there (else holds)."""
+        try:
+            return self.robot.return_and_release(self.rest, self.rest_tol)
+        finally:
+            self._confirm_read()
 
-        self._start_op("stop", stop, self._stop_done)
-
-    def _stop_done(self, ok, err: Optional[BaseException]) -> None:
+    def _stop_done(self, holding: Optional[str], err: Optional[BaseException]) -> None:
         r = self.run
         reason = r.stop_reason or "stopped"
         if err is not None:
             log.error("return to rest failed: %s", err)
-            ok = False
-        self._finish_run(reason, r.fault, "rest" if ok else "holding")
+            holding = f"the return to rest failed ({err})"
+        if holding:
+            log.error("run %s: the arm holds: %s", r.id, holding)
+        self._finish_run(reason, r.fault, "holding" if holding else "rest", holding)
 
-    def _finish_run(self, reason: str, fault: bool, verified: str) -> None:
+    def _finish_run(self, reason: str, fault: bool, verified: str, holding: Optional[str] = None) -> None:
         """Settle the state, then close the run's log; ``verified`` is the result if torque is
         confirmed off. The state comes first so a failing log never strands a holding arm."""
         r, self.run = self.run, None
-        self._settle(reason, fault)
+        self._settle(reason, fault, holding)
         if self.owned:
             result = "holding"
         elif self.state == "recovery":
@@ -672,17 +729,17 @@ class Worker:
             self.last_run = {"id": r.id, "trajectory": r.plan.traj.name, "loops_completed": r.loops_done,
                              "stop_reason": reason, "result": result, "log_error": str(e)}
 
-    def _settle(self, reason: str, fault: bool) -> None:
+    def _settle(self, reason: str, fault: bool, holding: Optional[str] = None) -> None:
         """After motion or a torque-off: recovery unless every motor confirms torque off."""
         try:
-            self._settle_checked(reason, fault)
+            self._settle_checked(reason, fault, holding)
         except Exception as e:
             log.exception("settling after %s failed", reason)
             self._enter_recovery(f"{reason}; the torque state could not be read ({e})")
 
-    def _settle_checked(self, reason: str, fault: bool) -> None:
+    def _settle_checked(self, reason: str, fault: bool, holding: Optional[str]) -> None:
         if self.owned:
-            self._enter_recovery(f"{reason}; the return to rest could not be verified and the arm is holding. "
+            self._enter_recovery(f"{reason}; the arm is holding: {holding or 'not verified at rest'}. "
                                  "Retry with stop, or support the arm and release")
             return
         torque = self._torque_state()
@@ -781,9 +838,9 @@ class Worker:
         hot = self._temperature_problem(s, FRESH_S)
         if hot:
             raise conflict(f"too hot to start ({hot}); let it cool")
-        away = self._away_from_rest(s)
+        away = self._away_from_rest(s.q)
         if away:
-            raise conflict(away)
+            raise conflict(self._not_at_rest(away))
         lim = self.cfg.limits
         try:
             plan = make_plan(traj, self.names, self.robot.limits, s.q, speed, loops, lim.max_speed,
@@ -819,9 +876,9 @@ class Worker:
         self.state, self.fault_text, self.message = "running", None, ""
         self.stall.reset()
         self.control_stall = None
-        self.api_seen = time.monotonic()
         self._next_log = 0.0
         approach = math.radians(lim.approach_speed_deg_s)
+        r.cancel.check = lambda: self._enable_problem(r, deadline)
 
         def enable():
             try:
@@ -829,12 +886,11 @@ class Worker:
                     self.watchdog_ms = self.robot.read_watchdogs()   # read-only, before torque comes on
                 except Exception as e:
                     log.warning("motor watchdog read failed: %s", e)
-                late = self._enable_problem(r, deadline, time.monotonic())   # last look before torque on
-                if late:
-                    r.stop_requested = late
-                    r.cancel.set()
-                    raise RuntimeError(late)
-                self.robot.enable(speed=approach, cancel=r.cancel)
+                if not self.robot.read_idle():   # a fresh reading for the gate, right before the enable
+                    raise RuntimeError("not every motor answered the reading right before torque on")
+                if r.cancel.is_set():
+                    raise RuntimeError(r.cancel.reason)
+                self.robot.enable(speed=approach, cancel=r.cancel)   # checks the gate before every frame
             finally:
                 self._confirm_read()
 
@@ -843,25 +899,26 @@ class Worker:
         return {"run_id": rid, "trajectory": traj.name, "loops": loops, "speed": speed,
                 "loop_seconds": round(plan.loop_seconds, 3)}
 
-    def _away_from_rest(self, s: Sample) -> Optional[str]:
-        """Why the arm is not at its supported rest pose (a run returns to the pose it started from
-        and releases torque there), or None."""
-        tol = math.radians(self.cfg.robot.rest_tolerance_deg)
-        away = [f"{self.names[i]} {math.degrees(s.q[i]):+.1f}°" for i, rest in self.rest
-                if not abs(s.q[i] - rest) <= tol]
-        if not away:
-            return None
-        return (f"the arm is not at its rest pose ({', '.join(away)}; rest within "
-                f"{self.cfg.robot.rest_tolerance_deg:g}°): a run ends by releasing torque at the pose it started "
-                "from, so it starts only from rest. Put the arm at rest first")
+    def _away_from_rest(self, q: list[float]) -> Optional[str]:
+        """The rest joints of pose ``q`` outside the rest envelope, or None."""
+        away = [f"{n} {math.degrees(q[self.names.index(n)]):+.1f}°" for n, rest in self.rest.items()
+                if not abs(q[self.names.index(n)] - rest) <= self.rest_tol]
+        return ", ".join(away) or None
+
+    def _not_at_rest(self, away: str) -> str:
+        return (f"the arm is not at its rest pose ({away}; rest within {self.cfg.robot.rest_tolerance_deg:g}°): "
+                "a run starts only from rest. Put the arm at rest first")
 
     def _api_lost(self, now: float) -> Optional[str]:
         if self.api_watchdog and now - self.api_seen > self.cfg.api_grace_s:
             return f"the API process was silent for {now - self.api_seen:.1f} s"
         return None
 
-    def _enable_problem(self, r: Run, deadline: Optional[float], now: float) -> Optional[str]:
-        """On the enable thread, just before torque comes on: a reason not to enable, or None."""
+    def _enable_problem(self, r: Run, deadline: Optional[float]) -> Optional[str]:
+        """The enable gate, checked by the robot before every enable frame: a reason not to turn
+        torque on, or None. Uses only what was received: the deadline, the API's own heartbeats
+        and the latest motor replies."""
+        now = time.monotonic()
         if r.stop_requested:
             return r.stop_requested
         if deadline is not None and now > deadline:
@@ -869,32 +926,32 @@ class Worker:
         lost = self._api_lost(now)
         if lost:
             return lost
-        return self._away_from_rest(self.robot.sample())
-
-    def _watch_enable(self, now: float) -> None:
-        """While enabling: the API must stay alive, or the enable is cancelled."""
-        r = self.run
-        if self.op.name == "enable" and not r.stop_requested:
-            lost = self._api_lost(now)
-            if lost:
-                r.stop_requested = lost
-                r.cancel.set()
+        s = self.robot.sample()
+        stale = [n for n in self.rest if not s.feedback_age[self.names.index(n)] < FRESH_S]
+        if stale:
+            return f"no fresh reading from {', '.join(stale)} before torque came on"
+        away = self._away_from_rest(s.q)
+        return f"the arm left its rest pose before torque came on ({away})" if away else None
 
     def _enable_done(self, _result, err: Optional[BaseException]) -> None:
         r = self.run
         if err is not None:
-            cancelled = bool(r.stop_requested) and r.cancel.is_set()
-            reason = r.stop_requested if cancelled else f"enable failed: {err}"
-            (log.info if cancelled else log.error)("run %s: %s", r.id, reason)
-            self._finish_run(reason, False, "not started")
+            reason = r.cancel.reason or r.stop_requested
+            (log.info if reason else log.error)("run %s: %s", r.id, reason or f"enable failed: {err}")
+            self._finish_run(reason or f"enable failed: {err}", False, "not started")
             return
-        # Torque is on. Nothing moves until every stop rule has been checked again.
+        # Torque is on. Nothing moves until the enable pose and every stop rule have been checked again.
+        pose = self.robot.enable_pose
+        away = self._away_from_rest(pose) if pose is not None else "no enable pose"
+        if away:
+            self._begin_stop(f"torque came on away from the rest pose ({away})", fault=True)
+            return
         now = time.monotonic()
         s = self.robot.sample()
         self._check_control(now)
         blocker = self._run_blocker(now, s)
         if self.shutdown_requested and not blocker:
-            blocker = ("daemon shutdown", False)
+            blocker = ("shutdown", False)
         if blocker:
             self._begin_stop(*blocker)
             return
@@ -909,7 +966,7 @@ class Worker:
         if self.state == "running":
             if self.op is not None:   # enabling: cancel it; no waypoint is sent
                 self.run.stop_requested = "stopped by request"
-                self.run.cancel.set()
+                self.run.cancel.cancel("stopped by request")
             else:
                 self._begin_stop("stopped by request")
             return {"message": "stopping: returning to rest"}
@@ -920,21 +977,15 @@ class Worker:
                                f"{self.torque}), so it cannot return it to rest: support the arm and release, "
                                "or cut motor power")
             self.state = "stopping"
-
-            def stop():
-                try:
-                    return self.robot.stop()
-                finally:
-                    self._confirm_read()
-
-            self._start_op("stop", stop, self._retry_stop_done)
+            self._start_op("stop", self._park, self._retry_stop_done)
             return {"message": "retrying the return to rest"}
         raise conflict(f"nothing to stop: the station is {self.state}")
 
-    def _retry_stop_done(self, ok, err: Optional[BaseException]) -> None:
+    def _retry_stop_done(self, holding: Optional[str], err: Optional[BaseException]) -> None:
         if err is not None:
             log.error("return to rest failed: %s", err)
-        self._settle("stop retried", False)
+            holding = f"the return to rest failed ({err})"
+        self._settle("stop retried", False, holding)
 
     def cmd_release(self, confirm: bool = False) -> dict:
         if confirm is not True:
@@ -1019,6 +1070,10 @@ class Worker:
         self.message = f"recording {rec.name!r} aborted, nothing saved: {why}"
 
     def _finish_recording(self, why: str) -> dict:
+        gap = self._recording_gap(time.monotonic(), self.robot.sample()) if self.connected else "not connected"
+        if gap:
+            self._abort_recording(gap)
+            raise conflict(f"nothing saved: {gap}")
         rec, self.recorder = self.recorder, None
         if self.state == "recording":
             self.state = "idle"
@@ -1044,35 +1099,28 @@ class Worker:
         return self._finish_recording("stopped by request")
 
     # ── shutdown ──
-    def request_shutdown(self, force: bool = False) -> None:
-        """Graceful (SIGTERM, SIGINT; repeating it changes nothing): a run comes to rest first and a
-        holding arm waits for an operator. ``force`` (SIGUSR2, from the daemon on a second stop
-        request) exits now."""
-        if force and not self.forced_exit:
-            log.critical("forced exit: a powered arm is left to its motor watchdogs (J2/J3 drop ~200 ms "
-                         "after commands stop)")
-            self.forced_exit = True
-        elif not self.shutdown_requested:
+    def request_shutdown(self) -> None:
+        """SIGTERM / SIGINT (repeating it changes nothing): a run comes to rest first and a holding
+        arm waits for an operator (stop retries the return, release drops it)."""
+        if not self.shutdown_requested:
             log.info("shutdown requested")
         self.shutdown_requested = True
 
     def _shutdown_step(self) -> None:
-        if self.forced_exit:
-            self.done = True
-            return
         if self.state == "running" and self.run is not None and self.run.stop_requested is None:
-            self.run.stop_requested = "daemon shutdown"
-            self.run.cancel.set()
+            self.run.stop_requested = "shutdown"
+            self.run.cancel.cancel("shutdown")
             return
         if self.state == "recording":
             try:
-                self._finish_recording("daemon shutdown")
+                self._finish_recording("shutdown")
             except CommandFailed as e:
                 log.warning("recording not saved: %s", e.message)
         if self.op is not None or self.state in ("running", "stopping"):
             return
         if self.connected and (self.owned or self._torque_state() != "off"):
             # Never drop the arm to exit: wait for an operator (stop / release) or motor power off.
+            self.waiting = True
             now = time.monotonic()
             self.message = ("shutting down once torque is off: stop retries the return to rest, release drops "
                             "the arm (support it first)")
@@ -1080,6 +1128,7 @@ class Worker:
                 self._next_shutdown_note = now + SHUTDOWN_NOTE_S
                 log.warning("shutdown waiting: torque is %s (%s)", self._torque_state(), self.fault_text)
             return
+        self.waiting = False
         if self.connected:
             try:
                 self.robot.disconnect()
@@ -1089,59 +1138,17 @@ class Worker:
         self.state, self.message = "offline", "shut down"
         self.done = True
 
-    def liveness(self) -> dict:
-        """What the daemon gets every LIVENESS_S: proof of life, and whether killing this process
-        could drop the arm (then it never kills it unasked)."""
-        holding = (self.robot.torque_owned or (self.connected and self.torque != "off")
-                   or self.state in ("running", "stopping"))
-        return {"state": self.state, "torque": self.torque, "holding": holding,
-                "loop_age_s": round(time.monotonic() - self.last_step, 3)}
-
-
-class _Monitor(threading.Thread):
-    """Independent of the worker loop: tells the daemon over a pipe that this process is alive and
-    whether it holds the arm (``fd``; None when no daemon started it), and logs when the worker loop
-    stops stepping while the arm is powered (the status cannot say so while that loop is stuck)."""
-
-    def __init__(self, worker: Worker, fd: Optional[int]):
-        super().__init__(name="station-monitor", daemon=True)
-        self.worker, self.fd = worker, fd
-        self.stop = threading.Event()
-        if fd is not None:
-            os.set_blocking(fd, False)
-
-    def run(self) -> None:
-        stalled = False
-        next_write = 0.0
-        while not self.stop.wait(0.05):
-            w = self.worker
-            now = time.monotonic()
-            age = now - w.last_step
-            if age > 1.0 and w.torque != "off" and not stalled:
-                stalled = True
-                log.error("worker loop stalled for %.1f s with torque %s (SDK control loop last ran %.0f ms ago)",
-                          age, w.torque, w.robot.tick_age() * 1e3 if w.connected else math.nan)
-            elif age <= 1.0:
-                stalled = False
-            if self.fd is not None and now >= next_write:
-                next_write = now + LIVENESS_S
-                try:
-                    os.write(self.fd, ipc.encode(w.liveness()))   # one short line: atomic on a pipe
-                except (BlockingIOError, InterruptedError):
-                    pass                                          # the daemon is behind; the next one counts
-                except OSError:
-                    self.fd = None                                # the daemon is gone
-                except Exception:
-                    log.exception("liveness report failed")
-
 
 def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
           stop: Optional[threading.Event] = None, instance: Optional[str] = None) -> int:
-    """Run the worker until SIGTERM/SIGINT (or until ``stop`` is set, when given: for tests).
-    ``instance`` (default: $MM_STATION_INSTANCE, set by the daemon) is the identity an IPC client
-    must present before it may send commands or heartbeats."""
+    """Run the worker until SIGTERM/SIGINT (or, for tests, until ``stop`` is set; then also when
+    the shutdown would wait for an operator). ``instance`` (default: random) is this worker's
+    identity; it goes, with the socket path and the robot backend, into the identity file the API
+    reads, and an IPC client must present it (and the same backend) before anything else."""
     cfg.ensure_dirs()
-    instance = os.environ.get(ipc.ENV_INSTANCE, "") if instance is None else instance
+    instance = secrets.token_hex(16) if instance is None else instance
+    if not (isinstance(instance, str) and instance):
+        raise ValueError("the worker instance id must be a non-empty string")
     lock = open(cfg.worker_lock_path, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1152,21 +1159,21 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
     sys.setswitchinterval(0.001)   # the SDK control thread gets the GIL back quickly
     robot = robot or robots.create(cfg.robot)
     server = ipc.Server(cfg.socket_path)
+    identity = {"instance": instance, "socket": str(cfg.socket_path), **ipc.robot_identity(cfg), "pid": os.getpid()}
     worker = Worker(cfg, robot, publish=lambda obj, droppable: server.broadcast(obj, droppable))
     worker.api_watchdog = True
 
     def on_message(conn, msg: dict) -> None:
         rid, cmd, args = msg.get("id"), msg.get("cmd"), msg.get("args") or {}
         if not conn.ready:   # nothing is accepted before this station's API proves who it is
-            given = args.get("instance") if isinstance(args, dict) else None
-            if cmd == "hello" and isinstance(given, str) and hmac.compare_digest(given.encode(), instance.encode()):
+            problem = ipc.hello_problem(args, identity) if cmd == "hello" else f"expected hello, got {cmd!r}"
+            if problem is None:
                 conn.ready = True
-                server.send(conn, {"type": "reply", "id": rid, "ok": True, "data": {"instance": instance}})
+                server.send(conn, {"type": "reply", "id": rid, "ok": True, "data": identity})
                 server.send(conn, {"type": "status", **worker.status()})
             else:
-                log.error("refused an IPC client that is not this station's API (cmd %r)", cmd)
-                server.send(conn, {"type": "reply", "id": rid, "ok": False, "code": 403,
-                                   "error": "this is another station's worker"})
+                log.error("refused an IPC client: %s", problem)
+                server.send(conn, {"type": "reply", "id": rid, "ok": False, "code": 403, "error": problem})
                 server.drop(conn)
             return
         if cmd == "heartbeat":
@@ -1194,34 +1201,24 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
     if stop is None:
         signal.signal(signal.SIGTERM, lambda *_: worker.request_shutdown())
         signal.signal(signal.SIGINT, lambda *_: worker.request_shutdown())
-        signal.signal(signal.SIGUSR2, lambda *_: worker.request_shutdown(force=True))
-    fd = os.environ.get(ipc.ENV_LIVENESS_FD)
-    monitor = _Monitor(worker, int(fd) if fd and stop is None else None)
-    monitor.start()
-    ppid = os.getppid()
+    ipc.write_identity(cfg.identity_path, identity)
+    log.info("worker %s: robot %s (%s via %s), socket %s", instance[:8], cfg.robot.type, cfg.robot.profile,
+             cfg.robot.backend, cfg.socket_path)
     worker.start()
     period = 1.0 / cfg.loop_hz
 
     def loop() -> None:
         next_t = time.monotonic()
-        last_parent_check = next_t
         while not worker.done:
-            if stop is not None and stop.is_set() and not worker.shutdown_requested:
-                worker.request_shutdown()
             if stop is not None and stop.is_set():
-                if worker.connected and worker.torque != "off" and worker.op is None and \
-                        worker.state not in ("running", "stopping"):
-                    worker.forced_exit = True   # tests: never wait for an operator
+                if worker.waiting:
+                    return   # tests only: never wait for an operator
+                worker.request_shutdown()
             try:
                 worker.step()
             except Exception as e:   # never leave the loop over a bug: the arm may be powered
                 worker.on_error(e)
             now = time.monotonic()
-            if now - last_parent_check >= 1.0:
-                last_parent_check = now
-                if stop is None and ppid != 1 and os.getppid() != ppid and not worker.shutdown_requested:
-                    log.error("the daemon process is gone; stopping")
-                    worker.request_shutdown()
             next_t += period
             if next_t < now:
                 next_t = now
@@ -1239,7 +1236,7 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
                 loop()
                 break
             except BaseException as e:   # whatever left the loop, a held arm keeps it running
-                if worker.forced_exit or not (worker.connected and robot.torque_owned):
+                if not (worker.connected and robot.torque_owned) or stop is not None:
                     raise
                 log.critical("the worker loop was left (%r) with the arm powered: staying up; stop retries "
                              "the return to rest, release drops the arm", e)
@@ -1252,14 +1249,15 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
                 log.exception("disconnect failed")
         if worker.connected and robot.torque_owned:
             log.critical("worker exiting while the arm is powered: J2/J3 drop ~200 ms after commands stop")
+        ipc.remove_identity(cfg.identity_path, instance)
         server.close()
-        monitor.stop.set()   # last: the daemon sees this process alive until it is done with the arm
         lock.close()
     return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="mm-worker", description="makermods-station arm worker (started by mm-daemon)")
+    ap = argparse.ArgumentParser(prog="mm-worker", description="makermods-station arm worker (the only process "
+                                 "that talks to the robot)")
     ap.add_argument("--config", help="station YAML file")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)

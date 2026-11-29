@@ -116,22 +116,24 @@ class SdkArm:
         return self.arm.state.name in ("ENABLED", "FAULT")
 
     def torque_report(self, fresh_s: float) -> list[str]:
-        """Per motor, from the mode bits of its own latest reply: "on" (run mode), "off" (reset mode,
-        nothing else), "stale" (no reply within ``fresh_s``), "unreported" (old firmware sends no
-        mode bits) or "mode N" (calibration or an undefined mode: not off)."""
+        """Per motor, from the mode bits of its own latest reply: "on" (run mode), "mode N"
+        (calibration or an undefined mode: not off), "off" (reset mode, on firmware known to report
+        its mode), "unreported" (reset-mode bits from firmware without mode reporting, or whose
+        parameter probe failed: they prove nothing) or "stale" (no reply within ``fresh_s``). Mode
+        bits other than reset always count, whatever the parameter probe said."""
         out = []
         for m in self.arm.motors:
             fb = m.feedback
             if fb is None or not m.feedback_age < fresh_s:
                 out.append("stale")
-            elif not m.params_supported:
-                out.append("unreported")
             elif fb.mode == self._mode_on:
                 out.append("on")
-            elif fb.mode == self._mode_off:
-                out.append("off")
-            else:
+            elif fb.mode != self._mode_off:
                 out.append(f"mode {fb.mode}")
+            elif not m.params_supported:
+                out.append("unreported")
+            else:
+                out.append("off")
         return out
 
     @property
@@ -197,15 +199,71 @@ class SdkArm:
         self._acked = set()   # torque may come on; even a failed enable proves nothing about release
         self.arm.enable(cancel=cancel, speed=speed)
 
-    def command(self, q: list[float], speed: Optional[float]) -> bool:
-        return self.arm.move_to(q, speed=speed, wait=False)
+    @property
+    def enable_pose(self) -> Optional[list[float]]:
+        """The pose the SDK measured when torque last came on (rad), or None."""
+        pose = self.arm.rest_pose
+        return list(pose) if pose is not None else None
 
-    def stop(self) -> bool:
-        held = self.torque_owned
-        ok = self.arm.stop()
-        if ok and held:   # stop() without a held arm sends nothing, so it acknowledges nothing
-            self._note_release()
-        return ok
+    def command(self, q: list[float], speed: Optional[float]) -> Optional[str]:
+        """Submit a target unless the control loop has paused (latched, or silent now) since the
+        last check; both are decided under the lock the loop latches its gaps with, so a pause can
+        never slip in between the check and the target. None: accepted; else why nothing was sent."""
+        with self._lock:
+            gap, self._overrun = self._overrun, 0.0
+            silent = 0.0 if self._last_tick is None else time.perf_counter() - self._last_tick
+            if gap:
+                return f"control loop paused: {gap * 1e3:.0f} ms between iterations"
+            if silent > self.tick_stall_s:
+                return f"control loop stalled: no iteration for {silent * 1e3:.0f} ms"
+            if not self.arm.move_to(q, speed=speed, wait=False):
+                return "the SDK refused the target"
+        return None
+
+    def return_and_release(self, rest: dict[str, float], tolerance: float) -> Optional[str]:
+        """Drive the joints in ``rest`` (rad) there (the others back to the enable pose), then turn
+        torque off only if a reading taken afterwards (not the cached one) has every joint in
+        ``rest`` within ``tolerance`` (rad). None: released at rest; otherwise the arm holds where
+        it is and the reason says why."""
+        arm = self.arm
+        if not self.torque_owned:
+            return "this session does not hold the arm"
+        target = self.enable_pose or arm.get_joint_positions()
+        index = {n: i for i, n in enumerate(self.joint_names)}
+        for name, q in rest.items():
+            lo, hi = self.limits[index[name]]
+            target[index[name]] = min(hi, max(lo, q))
+        current = arm.get_joint_positions()
+        target = [t if math.isfinite(t) else c for t, c in zip(target, current)]
+        if not all(math.isfinite(t) for t in target) or not arm.return_to_rest(target):
+            arm.hold_current_position()
+            return "the return to rest could not be verified"
+        away = self.away_from(rest, tolerance, fresh_after=[m.feedback_sequence for m in arm.motors])
+        if away:
+            arm.hold_current_position()
+            return f"after the return to rest {away}"
+        arm.disable()
+        self._note_release()
+        return None
+
+    def away_from(self, rest: dict[str, float], tolerance: float, fresh_after: Optional[list[int]] = None,
+                  wait: float = 0.5) -> Optional[str]:
+        """Why the joints in ``rest`` are not within ``tolerance`` of it, or None. With
+        ``fresh_after`` (feedback sequence numbers) only replies newer than those count, waiting up
+        to ``wait`` s for them."""
+        motors = self.arm.motors
+        index = [self.joint_names.index(n) for n in rest]
+        if fresh_after is not None:
+            deadline = time.monotonic() + wait
+            while any(motors[i].feedback_sequence == fresh_after[i] for i in index):
+                if time.monotonic() > deadline:
+                    stale = [self.joint_names[i] for i in index if motors[i].feedback_sequence == fresh_after[i]]
+                    return f"no new reading from {', '.join(stale)}"
+                time.sleep(0.002)
+        q = self.arm.get_joint_positions()
+        away = [f"{self.joint_names[i]} {math.degrees(q[i]):+.1f}°" for i, goal in zip(index, rest.values())
+                if not abs(q[i] - goal) <= tolerance]
+        return f"{', '.join(away)} outside {math.degrees(tolerance):g}° of rest" if away else None
 
     def release(self) -> None:
         connected = self.arm.state.name != "DISCONNECTED"

@@ -84,10 +84,7 @@ class Driver:
                 break
             self.worker.step()
             time.sleep(0.005)
-        if not self.worker.done:     # a test that left the arm holding: force the exit, release the sim
-            self.worker.request_shutdown()
-            self.worker.step()
-        if self.worker.robot.torque_owned:
+        if self.worker.robot.torque_owned:   # a test that left the arm holding: release the sim
             self.worker.robot.release()
 
 

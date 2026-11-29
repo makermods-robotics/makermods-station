@@ -27,7 +27,7 @@ class Robot(Protocol):
     limits: list[tuple[float, float]]    # rad, per joint
     temp_limits: list[Optional[float]]   # °C, per joint: the robot's own stop temperature, if it has one
     tick_stall_s: float                  # a control loop silent this long counts as stalled
-    rest_pose: dict[str, float]          # rad: the supported pose a run must start from (and returns to)
+    rest_pose: dict[str, float]          # rad: the folded pose a run starts from and returns to
 
     def connect(self, clear_faults: bool = False) -> None:
         """Find the motors and read them. Never changes torque; ``clear_faults`` clears motor faults."""
@@ -40,8 +40,9 @@ class Robot(Protocol):
     def torque_owned(self) -> bool:
         """This process's control session has torque on."""
     def torque_report(self, fresh_s: float) -> list[str]:
-        """Per joint, from the motor's own latest reply: "on" (run mode), "off" (reset mode only),
-        "stale", "unreported" (no mode bits), or "mode N" (any other mode: not off)."""
+        """Per joint, from the motor's own latest reply: "on" (run mode), "mode N" (any other mode
+        but reset: not off), "off" (reset mode, from firmware that reports its mode), "unreported"
+        (no trustworthy mode bits) or "stale"."""
     @property
     def unconfirmed_disable(self) -> list[str]:
         """Joints whose last torque-off was not acknowledged."""
@@ -64,12 +65,20 @@ class Robot(Protocol):
     def read_watchdogs(self) -> dict[str, Optional[float]]:
         """Each joint's motor-side command watchdog, ms (0 off, None unknown). Read-only."""
     def enable(self, speed: Optional[float] = None, cancel=None) -> None:
-        """Torque on holding the measured pose; ``speed`` caps motion until the first target,
-        ``cancel`` (a threading.Event) aborts an enable in progress, releasing what it turned on."""
-    def command(self, q: list[float], speed: Optional[float]) -> bool:
-        """Joint targets (rad), each joint capped at ``speed`` rad/s (None: the robot's limit)."""
-    def stop(self) -> bool:
-        """Return to the pose torque came on at, then torque off. False: it could not, and holds."""
+        """Torque on holding the measured pose; ``speed`` caps motion until the first target.
+        ``cancel`` (a threading.Event) is checked before every enable frame: once set, the enable
+        stops and releases what it turned on."""
+    @property
+    def enable_pose(self) -> Optional[list[float]]:
+        """The pose the robot measured when torque last came on (rad)."""
+    def command(self, q: list[float], speed: Optional[float]) -> Optional[str]:
+        """Joint targets (rad), each joint capped at ``speed`` rad/s. Refused (nothing sent) when
+        the control loop has paused since the last check; None: accepted, else why not."""
+    def return_and_release(self, rest: dict[str, float], tolerance: float) -> Optional[str]:
+        """Drive the joints in ``rest`` there, then torque off only if a fresh reading has each
+        within ``tolerance``. None: released at rest; else the arm holds and this says why."""
+    def away_from(self, rest: dict[str, float], tolerance: float) -> Optional[str]:
+        """Why the latest reading is not within ``tolerance`` of ``rest``, or None."""
     def release(self) -> None:
         """Torque off now, where the arm is (it drops unless supported)."""
     def clear_faults(self) -> None: ...

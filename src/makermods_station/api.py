@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from . import config as config_mod
-from .ipc import ENV_INSTANCE, AsyncClient, CommandError
+from .ipc import AsyncClient, CommandError, robot_identity
 from .robots import urdf_path
 from .runlog import RUN_ID_RE, list_runs
 from .trajectory import DEFAULT_NAME, TrajectoryError, TrajectoryStore, check_name
@@ -126,11 +126,11 @@ def _status_key(st: dict) -> str:
     return json.dumps(key, sort_keys=True)
 
 
-def create_app(cfg: config_mod.StationConfig, instance: Optional[str] = None) -> FastAPI:
-    """``instance`` (default: $MM_STATION_INSTANCE, set by the daemon): the worker must name it."""
+def create_app(cfg: config_mod.StationConfig) -> FastAPI:
+    """The worker is found through its identity file (cfg.identity_path) and used only if it drives
+    the robot this config names (type, profile, backend)."""
     feed = Feed()
-    instance = os.environ.get(ENV_INSTANCE, "") if instance is None else instance
-    worker = AsyncClient(cfg.socket_path, instance, feed.push, on_disconnect=feed.clear)
+    worker = AsyncClient(cfg.identity_path, robot_identity(cfg), feed.push, on_disconnect=feed.clear)
     cameras = CameraHub(cfg.cameras)
     tickets: dict[str, float] = {}
 
@@ -211,7 +211,8 @@ def create_app(cfg: config_mod.StationConfig, instance: Optional[str] = None) ->
         st = dict(feed.status or {}) if worker.connected else {}
         st.pop("type", None)
         if not worker.connected:
-            st = {"state": "unavailable", "torque": "unknown", "message": "the arm worker is not running"}
+            st = {"state": "unavailable", "torque": "unknown",
+                  "message": f"the arm worker is not available ({worker.problem or 'connecting'})"}
         elif feed.silent_s > WORKER_SILENT_S:
             st = {"state": "unavailable", "torque": "unknown",
                   "message": f"the arm worker has not reported for {feed.silent_s:.1f} s (stalled?)"}
@@ -533,7 +534,7 @@ or <a href="/v1/status">/v1/status</a>.</p>
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="mm-api", description="makermods-station API server (started by mm-daemon)")
+    ap = argparse.ArgumentParser(prog="mm-api", description="makermods-station API server (talks to the arm worker)")
     ap.add_argument("--config", help="station YAML file")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s api %(levelname)s %(message)s")
@@ -543,20 +544,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         os.nice(5)   # the arm worker comes first
     except OSError:
         pass
-    import signal
-    import threading
     import uvicorn
 
-    ppid = os.getppid()
-
-    def watch_parent() -> None:   # exit with the daemon that started this process
-        while True:
-            time.sleep(2.0)
-            if ppid != 1 and os.getppid() != ppid:
-                os.kill(os.getpid(), signal.SIGTERM)
-                return
-
-    threading.Thread(target=watch_parent, daemon=True).start()
     config = uvicorn.Config(create_app(cfg), host=cfg.host, port=cfg.port, log_level="warning",
                             ws="websockets-sansio", timeout_graceful_shutdown=2)
     # Bind first: the app connects to the worker (and starts its heartbeats) only once the port is

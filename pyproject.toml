@@ -17,6 +17,8 @@ dev = ["pytest", "httpx"]
 
 [project.scripts]
 mm = "makermods_station.cli:main"
+mm-worker = "makermods_station.worker:main"
+mm-api = "makermods_station.api:main"
 mm-daemon = "makermods_station.daemon:main"
 
 [tool.setuptools.packages.find]
