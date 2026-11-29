@@ -21,7 +21,7 @@ def test_run_completes_loops_and_returns_to_rest(driver, cfg):
     assert {"shoulder_lift_q", "gripper_temp", "loop_index"} <= set(rows[0])
     summary = json.loads((cfg.runs_dir / f"{res['run_id']}.json").read_text())
     assert summary["result"] == "rest" and summary["peak_temp_c"]["elbow_flex"] == 30.0
-    assert not driver.worker.robot.torque_on
+    assert driver.worker.torque == "off" and not driver.worker.robot.torque_owned
 
 
 def test_stop_returns_to_rest(driver):
@@ -55,11 +55,11 @@ def test_temperature_limit_stops_the_run(driver):
 def test_gripper_keeps_the_sdk_limit(driver):
     driver.call("run", trajectory="short", loops=None)
     driver.until(lambda w: w.run is not None and w.run.phase == "playing")
-    driver.worker.robot.sim.set_temperature("gripper", 60.0)    # exempt from 70 °C, over the SDK's 55 °C
+    driver.worker.robot.sim.set_temperature("gripper", 56.0)    # under 70 °C, over the SDK's 55 °C
     driver.until(lambda w: w.state in ("idle", "fault") and w.run is None, timeout=15)
-    assert "gripper" in driver.worker.last_run["stop_reason"]
-    assert driver.worker.last_run["stop_reason"].startswith("fault: gripper: overtemperature")
-    assert driver.worker.state == "fault" and not driver.worker.robot.torque_on
+    reason = driver.worker.last_run["stop_reason"]
+    assert reason.startswith(("fault: gripper: overtemperature", "temperature: gripper 56.0")), reason
+    assert driver.worker.last_run["result"] == "rest" and driver.worker.torque == "off"
 
 
 def test_motor_fault_holds_then_release_and_clear(driver):
@@ -68,8 +68,9 @@ def test_motor_fault_holds_then_release_and_clear(driver):
     driver.worker.robot.sim.fault("wrist_roll")
     driver.until(lambda w: w.run is None, timeout=20)
     w = driver.worker
-    assert w.state == "fault" and w.last_run["stop_reason"].startswith("fault: wrist_roll")
-    assert w.last_run["result"] == "holding" and w.robot.torque_on     # a faulted joint blocks the verified return
+    assert w.state == "recovery" and w.last_run["stop_reason"].startswith("fault: wrist_roll")
+    assert w.last_run["result"] == "holding" and w.robot.torque_owned   # a faulted joint blocks the verified return
+    assert w.torque == "on"
     with pytest.raises(CommandFailed) as e:
         driver.call("faults_clear")
     assert e.value.code == 409
@@ -77,7 +78,7 @@ def test_motor_fault_holds_then_release_and_clear(driver):
         driver.call("release")
     assert e.value.code == 400
     driver.call("release", confirm=True)
-    driver.until(lambda w: w.op is None and not w.robot.torque_on)
+    driver.until(lambda w: w.op is None and w.state == "fault" and w.torque == "off")
     w.robot.sim.fault("wrist_roll", False)
     driver.call("faults_clear")
     driver.until(lambda w: w.state == "idle")
@@ -165,3 +166,266 @@ def test_shutdown_brings_a_run_to_rest_first(driver):
     driver.until(lambda w: w.done, timeout=20)
     assert driver.worker.last_run["stop_reason"] == "daemon shutdown"
     assert driver.worker.last_run["result"] == "rest"
+
+
+# ── fault injection ──
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from conftest import Driver, drop_frames  # noqa: E402
+from makermods_station.robots.sdk_arm import maker_arm  # noqa: E402
+from makermods_station.worker import Worker  # noqa: E402
+
+
+def _disables(sim) -> int:
+    return sum(m.log.count("disable") for m in sim.motors.values())
+
+
+def test_failed_return_on_shutdown_keeps_holding(driver):
+    w, sim = driver.worker, driver.worker.robot.sim
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    sim.fault("wrist_roll")          # a faulted joint: the return to rest cannot be verified
+    driver.until(lambda w: w.run is None and w.op is None, timeout=20)
+    assert w.state == "recovery" and w.torque == "on" and w.robot.torque_owned
+    disables = _disables(sim)
+    with driver.lock:
+        w.request_shutdown()
+    time.sleep(2.0)
+    with driver.lock:
+        assert not w.done and w.state == "recovery" and w.robot.torque_owned
+        assert "shutting down once torque is off" in w.message
+        assert w.heartbeat()["holding"] is True
+    assert _disables(sim) == disables, "shutdown must not turn torque off"
+    with pytest.raises(CommandFailed):
+        driver.call("run", trajectory="short")
+    driver.call("release", confirm=True)              # an operator decision; allowed while shutting down
+    driver.until(lambda w: w.done, timeout=10)
+    assert not w.robot.torque_owned
+
+
+def test_exception_path_never_disconnects_a_holding_arm(driver):
+    w = driver.worker
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    with driver.lock:
+        w.on_error(RuntimeError("boom"))
+    driver.until(lambda w: w.state == "fault" and w.run is None, timeout=20)
+    assert w.last_run["stop_reason"] == "internal error: boom" and w.last_run["result"] == "rest"
+
+
+def test_lost_disable_is_not_torque_off(driver):
+    w, sim = driver.worker, driver.worker.robot.sim
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    restore = drop_frames(sim, "wrist_roll", "disable")   # the motor never takes (or answers) the disable
+    driver.call("stop")
+    driver.until(lambda w: w.run is None and w.op is None, timeout=20)
+    assert not w.robot.torque_owned and w.robot.unconfirmed_disable == ["wrist_roll"]
+    assert w.state == "recovery" and w.torque == "on"
+    assert w.last_run["result"] == "torque unconfirmed"
+    for cmd, args in (("run", {"trajectory": "short"}), ("record_start", {"name": "x"}), ("faults_clear", {})):
+        with pytest.raises(CommandFailed) as e:
+            driver.call(cmd, **args)
+        assert e.value.code == 409
+    with pytest.raises(CommandFailed, match="does not hold the arm"):
+        driver.call("stop")
+    driver.call("release", confirm=True)              # still ignored: stays in recovery
+    driver.until(lambda w: w.op is None)
+    assert w.state == "recovery" and w.torque == "on" and "cut motor power" in w.fault_text
+    restore()
+    driver.call("release", confirm=True)
+    driver.until(lambda w: w.op is None and w.state == "fault" and w.torque == "off")
+    driver.call("faults_clear")
+    driver.until(lambda w: w.state == "idle")
+
+
+def test_silent_motor_after_disable_is_never_reported_off(driver):
+    w, sim = driver.worker, driver.worker.robot.sim
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    drop_frames(sim, "elbow_flex", "disable", then=lambda m: setattr(m, "online", False))
+    driver.call("stop")
+    seen = set()
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        with driver.lock:
+            if w.run is None:
+                seen.add((w.state, w.torque))
+        time.sleep(0.01)
+    assert all(t != "off" for _, t in seen), seen
+    assert ("offline", "unknown") in seen and not any(s == "idle" for s, _ in seen)
+
+
+def test_stop_during_enable_sends_no_waypoint(driver):
+    w = driver.worker
+    gate, sent, speeds = threading.Event(), [], []
+    real_enable, real_command = w.robot.enable, w.robot.command
+
+    def slow_enable(speed=None, cancel=None):      # an enable that completes despite the stop
+        speeds.append(speed)
+        gate.wait(5)
+        real_enable(speed=speed)
+
+    w.robot.enable = slow_enable
+    w.robot.command = lambda q, speed: sent.append(q) or real_command(q, speed)
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.op is not None and w.op.name == "enable")
+    driver.call("stop")
+    gate.set()
+    driver.until(lambda w: w.state == "idle", timeout=20)
+    assert sent == [], "no waypoint may follow an accepted stop"
+    assert speeds == [pytest.approx(math.radians(w.cfg.limits.approach_speed_deg_s))]
+    assert w.last_run["stop_reason"] == "stopped by request" and w.last_run["result"] == "rest"
+
+
+def test_stop_during_enable_cancels_it(driver):
+    w = driver.worker
+    sent = []
+    real_read, real_command = w.robot.read_watchdogs, w.robot.command
+    w.robot.read_watchdogs = lambda: time.sleep(0.3) or real_read()
+    w.robot.command = lambda q, speed: sent.append(q) or real_command(q, speed)
+    driver.call("run", trajectory="short", loops=None)
+    driver.call("stop")
+    driver.until(lambda w: w.state == "idle", timeout=20)
+    assert sent == [] and w.last_run["result"] == "not started"
+    assert w.last_run["stop_reason"] == "stopped by request" and w.torque == "off"
+
+
+def test_expired_start_commands_are_refused_and_queryable(driver):
+    w = driver.worker
+    with pytest.raises(CommandFailed) as e:
+        driver.call("run", trajectory="short", request_id="late1", deadline=time.monotonic() - 0.01)
+    assert e.value.code == 408
+    assert w.state == "idle" and w.run is None and w.op is None
+    out = driver.call("request", id="late1")
+    assert out["ok"] is False and out["code"] == 408 and out["cmd"] == "run"
+    res = driver.call("run", trajectory="short", loops=1, request_id="ok1", deadline=time.monotonic() + 5)
+    assert driver.call("request", id="ok1")["data"]["run_id"] == res["run_id"]
+    with pytest.raises(CommandFailed) as e:
+        driver.call("request", id="never")
+    assert e.value.code == 404
+    driver.until(lambda w: w.state == "idle" and w.run is None, timeout=20)
+
+
+def test_feedback_loss_while_idle_goes_offline_and_reconnects(driver):
+    w, sim = driver.worker, driver.worker.robot.sim
+    w.cfg.reconnect_s = 0.3
+    sim.offline("wrist_roll")
+    driver.until(lambda w: w.state == "offline", timeout=5)
+    assert "wrist_roll" in w.message and w.torque == "unknown" and not w.connected
+    with pytest.raises(CommandFailed):
+        driver.call("run", trajectory="short")
+    time.sleep(1.0)
+    assert w.state == "offline"                      # still silent: reconnects keep failing
+    sim.offline("wrist_roll", False)
+    driver.until(lambda w: w.state == "idle", timeout=10)
+    assert w.torque == "off"
+    assert not any(m.enabled for m in sim.motors.values())   # a reconnect never enables
+
+
+def test_feedback_loss_aborts_a_recording(driver, cfg):
+    w, sim = driver.worker, driver.worker.robot.sim
+    w.cfg.reconnect_s = 0.3
+    driver.call("record_start", name="gap")
+    time.sleep(0.3)
+    sim.offline("elbow_flex")
+    driver.until(lambda w: w.state == "offline", timeout=5)
+    assert w.recorder is None and w.last_recording == {"name": "gap", "saved": False,
+                                                       "reason": w.last_recording["reason"]}
+    assert "elbow_flex" in w.last_recording["reason"]
+    assert not (cfg.trajectories_dir / "gap.json").exists()
+    sim.offline("elbow_flex", False)
+    driver.until(lambda w: w.state == "idle", timeout=10)
+
+
+def test_recording_length_is_bounded(driver, cfg):
+    driver.worker.cfg.max_recording_s = 0.4
+    driver.call("record_start", name="long")
+    driver.until(lambda w: w.state == "idle", timeout=5)
+    rec = driver.worker.last_recording
+    assert rec["saved"] and "limit" in rec["reason"]
+    assert (cfg.trajectories_dir / "long.json").exists()
+
+
+def test_missing_temperature_stops_the_run(driver):
+    w = driver.worker
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    real = w.robot.sample
+
+    def no_temp():
+        s = real()
+        s.temp[2] = math.nan
+        return s
+
+    w.robot.sample = no_temp
+    driver.until(lambda w: w.state != "running", timeout=10)
+    w.robot.sample = real
+    driver.until(lambda w: w.state == "idle", timeout=20)
+    assert w.last_run["stop_reason"] == "temperature: no fresh reading from elbow_flex"
+    assert w.last_run["result"] == "rest"
+
+
+def test_control_stall_stops_the_run(driver):
+    w = driver.worker
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+    real = w.robot.tick_age
+    w.robot.tick_age = lambda: 1.0
+    driver.until(lambda w: w.state != "running", timeout=5)
+    assert w.status()["control"]["stalled"].startswith("control loop stalled")
+    w.robot.tick_age = real
+    driver.until(lambda w: w.run is None and w.op is None, timeout=20)
+    assert w.last_run["stop_reason"].startswith("control loop stalled") and w.state == "fault"
+
+
+def test_run_log_failure_stops_the_run(driver):
+    w = driver.worker
+    driver.call("run", trajectory="short", loops=None)
+    driver.until(lambda w: w.run is not None and w.run.phase == "playing")
+
+    def full(_text):
+        raise OSError(28, "No space left on device")
+
+    with driver.lock:
+        w.run.log._file.write = full
+    driver.until(lambda w: w.state == "idle", timeout=20)
+    assert w.last_run["stop_reason"].startswith("run log failed (CSV write")
+    assert w.last_run["result"] == "rest" and "No space" in w.last_run["log_error"]
+
+
+def test_no_run_without_free_disk(driver):
+    driver.worker.cfg.min_free_mb = 1e12
+    with pytest.raises(CommandFailed) as e:
+        driver.call("run", trajectory="short")
+    assert e.value.code == 507 and driver.worker.state == "idle"
+
+
+def _driver_for(cfg, robot):
+    w = Worker(cfg, robot)
+    w.start()
+    return Driver(w)
+
+
+def test_motors_holding_at_connect_is_recovery(cfg, store):
+    robot = maker_arm(cfg.robot)
+    for m in robot.sim.motors.values():
+        m.enabled = True              # left on by an earlier session
+    robot.sim.motor("shoulder_lift").can_timeout = 200 * 20
+    d = _driver_for(cfg, robot)
+    try:
+        d.until(lambda w: w.state == "recovery", timeout=10)
+        w = d.worker
+        assert w.torque == "on" and not robot.torque_owned and "after connecting" in w.fault_text
+        assert w.status()["robot"]["watchdog_ms"]["shoulder_lift"] == 200
+        for cmd, args in (("run", {"trajectory": "short"}), ("record_start", {"name": "x"})):
+            with pytest.raises(CommandFailed) as e:
+                d.call(cmd, **args)
+            assert e.value.code == 409
+        d.call("release", confirm=True)
+        d.until(lambda w: w.state == "fault" and w.torque == "off" and w.op is None)
+        d.call("faults_clear")
+        d.until(lambda w: w.state == "idle")
+    finally:
+        d.close()

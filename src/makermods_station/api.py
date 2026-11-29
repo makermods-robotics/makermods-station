@@ -18,6 +18,7 @@ import re
 import secrets
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -38,22 +39,34 @@ log = logging.getLogger("makermods_station.api")
 MAX_STREAM_HZ = 100
 TELEMETRY_PERIOD = 1.0
 BOUNDARY = "frame"
+START_TIMEOUT_S = 10.0     # how long a start command may wait for the worker
+DEADLINE_MARGIN_S = 2.0    # the worker rejects a start this long before the API gives up on it
+WORKER_SILENT_S = 2.5      # no push from the worker for this long: its data is not current
+SAMPLE_STALE_S = 1.0       # a joint sample older than this is not served as current
 TICKET_TTL_S = 60.0
+REQUEST_ID = r"^[A-Za-z0-9_-]{1,64}$"
 
 
 class RunBody(BaseModel):
     trajectory: str = DEFAULT_NAME
     loops: Optional[int] = Field(None, ge=1, description="null: loop until stopped")
     speed: float = Field(1.0, gt=0)
+    request_id: Optional[str] = Field(None, pattern=REQUEST_ID,
+                                      description="your id for this request; GET /v1/requests/{id} gives its outcome")
 
 
 class RecordBody(BaseModel):
     name: str
     overwrite: bool = False
+    request_id: Optional[str] = Field(None, pattern=REQUEST_ID)
 
 
 class ReleaseBody(BaseModel):
     confirm: bool = False
+
+
+class ConnectBody(BaseModel):
+    clear_faults: bool = Field(False, description="also clear motor faults (they block connecting)")
 
 
 class Feed:
@@ -63,9 +76,27 @@ class Feed:
         self.sample: Optional[dict] = None
         self.status: Optional[dict] = None
         self.status_version = 0
+        self.last_push = 0.0
         self._status_event = asyncio.Event()
 
+    def clear(self) -> None:
+        """The worker connection is gone: nothing cached is current any more."""
+        self.sample = None
+        self.push({"type": "status", "state": "unavailable", "torque": "unknown",
+                   "message": "the arm worker is not running"})
+
+    @property
+    def silent_s(self) -> float:
+        return time.monotonic() - self.last_push
+
+    def current_sample(self) -> Optional[dict]:
+        s = self.sample
+        if s is None or self.silent_s > WORKER_SILENT_S or time.time() - s["t"] > SAMPLE_STALE_S:
+            return None
+        return s
+
     def push(self, msg: dict) -> None:
+        self.last_push = time.monotonic()
         kind = msg.get("type")
         if kind == "sample":
             self.sample = msg
@@ -92,7 +123,7 @@ def _status_key(st: dict) -> str:
 
 def create_app(cfg: config_mod.StationConfig) -> FastAPI:
     feed = Feed()
-    worker = AsyncClient(cfg.socket_path, feed.push)
+    worker = AsyncClient(cfg.socket_path, feed.push, on_disconnect=feed.clear)
     cameras = CameraHub(cfg.cameras)
     tickets: dict[str, float] = {}
 
@@ -142,6 +173,20 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
         except CommandError as e:
             raise HTTPException(e.code, e.message) from None
 
+    async def start_command(cmd: str, body: dict) -> dict:
+        """A command that starts something: it carries a request id and a deadline after which the
+        worker refuses it, so a request the API gave up on (504) never starts later."""
+        rid = body.pop("request_id", None) or uuid.uuid4().hex
+        args = {**body, "request_id": rid, "deadline": time.monotonic() + START_TIMEOUT_S - DEADLINE_MARGIN_S}
+        try:
+            data = await worker.request(cmd, args, START_TIMEOUT_S)
+        except CommandError as e:
+            detail = e.message
+            if e.code in (503, 504):
+                detail += f" (request {rid}: GET /v1/requests/{rid} says whether it started)"
+            raise HTTPException(e.code, detail, headers={"X-Request-Id": rid}) from None
+        return {**data, "request_id": rid}
+
     def joint_names() -> list[str]:
         st = feed.status or {}
         return (st.get("robot") or {}).get("joints") or []
@@ -159,7 +204,10 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
         st = dict(feed.status or {}) if worker.connected else {}
         st.pop("type", None)
         if not worker.connected:
-            st = {"state": "unavailable", "message": "the arm worker is not running"}
+            st = {"state": "unavailable", "torque": "unknown", "message": "the arm worker is not running"}
+        elif feed.silent_s > WORKER_SILENT_S:
+            st = {"state": "unavailable", "torque": "unknown",
+                  "message": f"the arm worker has not reported for {feed.silent_s:.1f} s (stalled?)"}
         st["api"] = {"version": __version__, "uptime_s": round(time.monotonic() - started, 1),
                      "stream_clients": counters["streams"], "mjpeg_clients": counters["mjpeg"],
                      "worker_connected": worker.connected}
@@ -167,13 +215,14 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
 
     @app.get("/v1/state", dependencies=auth)
     async def state() -> dict:
-        s = feed.sample
-        if not worker.connected or s is None:
-            raise HTTPException(503, "no reading from the arm worker")
+        s = feed.current_sample() if worker.connected else None
+        if s is None:
+            raise HTTPException(503, "no current reading from the arm worker")
         names = joint_names()
-        return {"t": s["t"], "seq": s["seq"], "joints": [
+        age = s.get("age") or [None] * len(names)
+        return {"t": s["t"], "seq": s["seq"], "stale": s.get("stale", False), "joints": [
             {"name": n, "q": s["q"][i], "dq": s["dq"][i], "tau": s["tau"][i], "temp": s["temp"][i],
-             "cmd": s["cmd"][i], "fault": s["faults"][i]} for i, n in enumerate(names)]}
+             "cmd": s["cmd"][i], "fault": s["faults"][i], "feedback_age_s": age[i]} for i, n in enumerate(names)]}
 
     # ── commands ──
     @app.post("/v1/tickets", dependencies=auth)
@@ -185,7 +234,13 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
 
     @app.post("/v1/run", dependencies=auth)
     async def run(body: RunBody) -> dict:
-        return await command("run", body.model_dump())
+        return await start_command("run", body.model_dump())
+
+    @app.get("/v1/requests/{request_id}", dependencies=auth)
+    async def request_outcome(request_id: str) -> dict:
+        if not re.match(REQUEST_ID, request_id):
+            raise HTTPException(422, "bad request id")
+        return await command("request", {"id": request_id})
 
     @app.post("/v1/stop", dependencies=auth)
     async def stop() -> dict:
@@ -196,12 +251,12 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
         return await command("release", body.model_dump())
 
     @app.post("/v1/connect", dependencies=auth)
-    async def connect() -> dict:
-        return await command("connect")
+    async def connect(body: Optional[ConnectBody] = None) -> dict:
+        return await command("connect", (body or ConnectBody()).model_dump())
 
     @app.post("/v1/record/start", dependencies=auth)
     async def record_start(body: RecordBody) -> dict:
-        return await command("record_start", body.model_dump())
+        return await start_command("record_start", body.model_dump())
 
     @app.post("/v1/record/stop", dependencies=auth)
     async def record_stop() -> dict:
@@ -366,25 +421,34 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
             next_t = loop.time()
             next_tel = next_t
             last_seq = None
+            silent_sent = False
             while True:
                 now = loop.time()
+                if feed.silent_s > WORKER_SILENT_S and not silent_sent:
+                    silent_sent = True
+                    await ws.send_text(json.dumps({"type": "status", "state": "unavailable", "torque": "unknown",
+                                                   "message": "the arm worker stopped reporting"}))
+                elif feed.silent_s <= WORKER_SILENT_S and silent_sent:
+                    silent_sent = False
+                    await ws.send_text(json.dumps(_status_msg(feed)))
                 if status_wait.done():
                     status_wait = asyncio.create_task(feed.status_changed())
                     await ws.send_text(json.dumps(_status_msg(feed)))
                 if now >= next_t:
-                    s = feed.sample
-                    if s is not None and s["seq"] != last_seq and worker.connected:
+                    s = feed.current_sample() if worker.connected else None
+                    if s is not None and s["seq"] != last_seq:
                         last_seq = s["seq"]
                         await ws.send_text(json.dumps({"type": "joints", "t": s["t"], "seq": s["seq"], "q": s["q"],
-                                                       "dq": s["dq"], "tau": s["tau"]}))
+                                                       "dq": s["dq"], "tau": s["tau"], "stale": s.get("stale", False)}))
                     next_t += period
                     if next_t < loop.time():
                         next_t = loop.time() + period
                 if now >= next_tel:
                     next_tel = now + TELEMETRY_PERIOD
-                    s, st = feed.sample or {}, feed.status or {}
+                    s, st = (feed.current_sample() if worker.connected else None) or {}, feed.status or {}
                     await ws.send_text(json.dumps({"type": "telemetry", "t": s.get("t"), "temp": s.get("temp"),
-                                                   "faults": s.get("faults"), "loop_hz": st.get("loop_hz"),
+                                                   "faults": s.get("faults"), "age": s.get("age"),
+                                                   "loop_hz": st.get("loop_hz"),
                                                    "loop_gap_max_ms": st.get("loop_gap_max_ms"),
                                                    "worker_hz": st.get("worker_hz")}))
                 timeout = max(0.0, min(next_t, next_tel) - loop.time())

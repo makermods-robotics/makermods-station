@@ -5,6 +5,8 @@ The worker is the server. A client sends ``{"id": n, "cmd": "...", "args": {...}
 "code": 409, "error": "..."}``. The worker also pushes ``{"type": "sample", ...}`` every loop and
 ``{"type": "status", ...}`` on every change. The server never blocks on a slow client: samples
 are dropped while its buffer is full, and a client that stops reading entirely is disconnected.
+The API's client sends ``{"cmd": "heartbeat"}`` (no reply) every HEARTBEAT_S; a run stops when
+those stop coming (station.api_grace_s).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ log = logging.getLogger(__name__)
 SAMPLE_BACKLOG = 64 * 1024        # bytes queued for a client above which samples are dropped
 MAX_BACKLOG = 4 * 1024 * 1024     # above which the client is disconnected
 MAX_LINE = 1024 * 1024
+HEARTBEAT_S = 0.5
 
 
 def encode(obj: Any) -> bytes:
@@ -183,10 +186,12 @@ class AsyncClient:
     """The API process's connection to the worker: requests with replies, plus a push feed.
     Reconnects on its own; ``connected`` says whether the worker is reachable now."""
 
-    def __init__(self, path: Path, on_push: Callable[[dict], None], on_connect: Optional[Callable[[], None]] = None):
+    def __init__(self, path: Path, on_push: Callable[[dict], None], on_connect: Optional[Callable[[], None]] = None,
+                 on_disconnect: Optional[Callable[[], None]] = None):
         self.path = Path(path)
         self.on_push = on_push
         self.on_connect = on_connect
+        self.on_disconnect = on_disconnect
         self._writer: Optional[asyncio.StreamWriter] = None
         self._pending: dict[int, asyncio.Future] = {}
         self._ids = itertools.count(1)
@@ -218,6 +223,7 @@ class AsyncClient:
             log.info("connected to the arm worker")
             if self.on_connect:
                 self.on_connect()
+            beat = asyncio.get_running_loop().create_task(self._heartbeat(writer))
             try:
                 while True:
                     line = await reader.readline()
@@ -236,8 +242,11 @@ class AsyncClient:
             except (ConnectionError, asyncio.IncompleteReadError, ValueError):
                 pass
             finally:
+                beat.cancel()
                 self.connected = False
                 self._writer = None
+                if self.on_disconnect:
+                    self.on_disconnect()
                 for fut in self._pending.values():
                     if not fut.done():
                         fut.set_exception(CommandError(503, "lost the connection to the arm worker"))
@@ -245,6 +254,15 @@ class AsyncClient:
                 writer.close()
                 log.warning("arm worker connection closed; reconnecting")
             await asyncio.sleep(0.2)
+
+    async def _heartbeat(self, writer: asyncio.StreamWriter) -> None:
+        line = encode({"cmd": "heartbeat"})
+        while True:
+            try:
+                writer.write(line)
+            except (ConnectionError, RuntimeError):
+                return
+            await asyncio.sleep(HEARTBEAT_S)
 
     async def request(self, cmd: str, args: Optional[dict] = None, timeout: float = 10.0) -> Any:
         if self._writer is None:

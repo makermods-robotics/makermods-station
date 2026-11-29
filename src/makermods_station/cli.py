@@ -32,8 +32,9 @@ def _print_json(obj) -> None:
 
 
 def describe_status(st: dict) -> str:
+    torque = st.get("torque")
     lines = [f"state     {st.get('state')}" + (f" ({st['phase']})" if st.get("phase") else "")
-             + ("  torque ON" if st.get("torque") else "  torque off" if "torque" in st else "")]
+             + ({"on": "  torque ON", "off": "  torque off"}.get(torque, "  torque UNKNOWN") if torque else "")]
     if st.get("loop_hz") is not None:
         gap = st.get("loop_gap_max_ms") or 0
         lines.append(f"loop      {st['loop_hz']:.1f} Hz" + (f" (longest gap {gap:.1f} ms)" if gap else ""))
@@ -48,9 +49,18 @@ def describe_status(st: dict) -> str:
     if rec:
         lines.append(f"recording {rec['name']}: {rec['samples']} samples, {rec['elapsed_s']:.1f} s")
     if st.get("fault"):
-        lines.append(f"fault     {st['fault']}")
+        lines.append(f"{'recovery' if st.get('state') == 'recovery' else 'fault':<10}{st['fault']}")
     if st.get("message"):
         lines.append(f"message   {st['message']}")
+    fb = st.get("feedback") or {}
+    if fb.get("stale"):
+        lines.append(f"stale     no recent feedback from {', '.join(fb['stale'])}")
+    ctl = st.get("control") or {}
+    if ctl.get("stalled"):
+        lines.append(f"control   {ctl['stalled']}")
+    wd = (st.get("robot") or {}).get("watchdog_ms")
+    if wd and st.get("state") != "unavailable":
+        lines.append("watchdog  " + ", ".join(f"{k} {v:g} ms" if v is not None else f"{k} ?" for k, v in wd.items()))
     last = st.get("last_run")
     if last and not run:
         lines.append(f"last run  {last['id']}: {last.get('trajectory')} {last.get('loops_completed')} loop(s), "
@@ -172,7 +182,20 @@ def _follow(c: StationClient, run_id: str) -> int:
 
 
 def cmd_run(c: StationClient, a) -> int:
-    res = c.run(a.trajectory, loops=a.loops, speed=a.speed)
+    try:
+        res = c.run(a.trajectory, loops=a.loops, speed=a.speed)
+    except StationError as e:
+        if e.request_id is None:
+            raise
+        time.sleep(2.5)   # past the worker's deadline for it: the outcome is final now
+        try:
+            out = c.request_outcome(e.request_id)
+        except StationError as e2:
+            raise StationError(e.status, f"{e.message}; whether the run started is unknown ({e2.message}): "
+                                         "check `mm status`") from None
+        if not out.get("ok"):
+            raise StationError(out.get("code", 0), f"not started: {out.get('error')}") from None
+        res = out["data"]
     loops = res["loops"] if res["loops"] is not None else "until stopped"
     print(f"run {res['run_id']}: {res['trajectory']}, {loops} loop(s) of {res['loop_seconds']:.1f} s at speed "
           f"{res['speed']:g}. The arm is moving; `mm stop` returns it to rest.")
@@ -196,7 +219,7 @@ def cmd_release(c: StationClient, a) -> int:
 
 
 def cmd_connect(c: StationClient, a) -> int:
-    print(c.connect()["message"])
+    print(c.connect(clear_faults=a.clear_faults)["message"])
     return 0
 
 
@@ -304,10 +327,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait", action="store_true", help="follow the run until it ends; Ctrl-C stops it")
     p.set_defaults(fn=cmd_run)
     add("stop", help="stop the run: return to rest, then torque off").set_defaults(fn=cmd_stop)
-    p = add("release", help="torque off where the arm is, after a return to rest failed (it drops)")
+    p = add("release", help="torque off where the arm is, in recovery (it drops)")
     p.add_argument("--yes", action="store_true", help="the arm is supported")
     p.set_defaults(fn=cmd_release)
-    add("connect", help="retry connecting to the robot").set_defaults(fn=cmd_connect)
+    p = add("connect", help="retry connecting to the robot (read-only; never enables)")
+    p.add_argument("--clear-faults", action="store_true", help="also clear motor faults that block connecting")
+    p.set_defaults(fn=cmd_connect)
     p = add("faults", help="clear motor faults (torque must be off)")
     p.add_argument("action", choices=["clear"])
     p.set_defaults(fn=cmd_faults)

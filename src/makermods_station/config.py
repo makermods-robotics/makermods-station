@@ -4,6 +4,7 @@ real hardware and listening beyond loopback both need a file that says so."""
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,9 @@ class RobotConfig:
     backend: str = "mock"        # mock (simulated motors) | gs_usb | socketcan | slcan
     port: Optional[str] = None   # gs_usb:<serial> or a serial device
     channel: Optional[str] = None  # socketcan interface
+    # Motors on old firmware report no torque state. False: the station never reports their torque
+    # as off (it stays "unknown"); True: it trusts the SDK's disable acknowledgement for them.
+    allow_unreported_torque: bool = False
 
 
 @dataclass
@@ -45,10 +49,12 @@ class StallConfig:
     exclude: list[str] = field(default_factory=lambda: ["gripper"])
 
 
+MAX_TEMP_CEILING_C = 70.0   # limits.max_temp_c may be lowered, never raised above this
+
+
 @dataclass
 class LimitsConfig:
-    max_temp_c: float = 70.0
-    temp_exempt: list[str] = field(default_factory=lambda: ["gripper"])   # keep the SDK's own limit
+    max_temp_c: float = MAX_TEMP_CEILING_C   # a joint with a stricter SDK limit (the gripper) keeps it
     max_speed: float = 1.5             # largest playback speed factor
     max_joint_speed_deg_s: float = 90.0  # a trajectory faster than this at the requested speed is refused
     approach_speed_deg_s: float = 20.0   # move to the first waypoint
@@ -66,6 +72,11 @@ class StationConfig:
     loop_hz: float = 100.0       # worker loop: trajectory feed, checks, state publish
     idle_hz: float = 100.0       # torque-off reads (Arm.refresh); each costs ~11 ms on a 7-motor bus
     log_hz: float = 50.0         # per-run CSV
+    run_log_max_mb: float = 500.0    # a run's CSV stops growing here (its summary keeps updating)
+    min_free_mb: float = 1024.0      # no run starts below this much free disk; CSV rows stop below half
+    max_recording_s: float = 600.0   # a recording is saved and ended at this length
+    api_grace_s: float = 5.0         # a run stops when the API process is silent this long
+    reconnect_s: float = 3.0         # retry an offline robot this often (read-only; never enables)
     robot: RobotConfig = field(default_factory=RobotConfig)
     limits: LimitsConfig = field(default_factory=LimitsConfig)
     stall: StallConfig = field(default_factory=StallConfig)
@@ -130,7 +141,11 @@ def load(path: Optional[str | Path] = None) -> StationConfig:
             raise ConfigError(f"{path}: expected a mapping at the top level")
     raw = dict(raw)
     robot = _section(RobotConfig, raw.pop("robot", None), "robot")
-    limits = _section(LimitsConfig, raw.pop("limits", None), "limits")
+    limits_raw = raw.pop("limits", None)
+    if isinstance(limits_raw, dict) and "temp_exempt" in limits_raw:
+        raise ConfigError("limits.temp_exempt is gone: every joint stops at limits.max_temp_c, and a joint with "
+                          "a stricter SDK limit (the gripper, 55 °C) keeps that; remove the key")
+    limits = _section(LimitsConfig, limits_raw, "limits")
     stall = _section(StallConfig, raw.pop("stall", None), "stall")
     cams_raw = raw.pop("cameras", None) or []
     if not isinstance(cams_raw, list):
@@ -156,6 +171,11 @@ def load(path: Optional[str | Path] = None) -> StationConfig:
         raise ConfigError("station.log_hz must be in [1, loop_hz]")
     if not 0 < cfg.limits.max_speed <= 3:
         raise ConfigError("limits.max_speed must be in (0, 3]")
+    if not (math.isfinite(cfg.limits.max_temp_c) and 0 < cfg.limits.max_temp_c <= MAX_TEMP_CEILING_C):
+        raise ConfigError(f"limits.max_temp_c must be in (0, {MAX_TEMP_CEILING_C:g}]")
+    for name in ("run_log_max_mb", "min_free_mb", "max_recording_s", "api_grace_s", "reconnect_s"):
+        if not (math.isfinite(getattr(cfg, name)) and getattr(cfg, name) > 0):
+            raise ConfigError(f"station.{name} must be positive")
     if cfg.token_file is not None:
         if cfg.token:
             raise ConfigError("set station.token or station.token_file, not both")

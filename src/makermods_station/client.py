@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import uuid
 import urllib.parse
 import urllib.request
 from typing import Any, Iterator, Optional
@@ -26,6 +27,7 @@ class StationError(Exception):
         super().__init__(f"{status}: {message}" if status else message)
         self.status = status
         self.message = message
+        self.request_id: Optional[str] = None   # set on a start command whose outcome is unknown
 
 
 def base_url(host: Optional[str] = None) -> str:
@@ -96,8 +98,22 @@ class StationClient:
                 yield json.loads(text)
 
     # ── runs ──
-    def run(self, trajectory: str = "default", loops: Optional[int] = None, speed: float = 1.0) -> dict:
-        return self._post("/v1/run", {"trajectory": trajectory, "loops": loops, "speed": speed})
+    def run(self, trajectory: str = "default", loops: Optional[int] = None, speed: float = 1.0,
+            request_id: Optional[str] = None) -> dict:
+        """Start a run. If the reply is lost (StationError with status 0, 503 or 504), its
+        ``request_id`` tells, through request_outcome(), whether the run started."""
+        rid = request_id or uuid.uuid4().hex
+        try:
+            return self._post("/v1/run", {"trajectory": trajectory, "loops": loops, "speed": speed,
+                                          "request_id": rid})
+        except StationError as e:
+            if e.status in (0, 503, 504):
+                e.request_id = rid
+            raise
+
+    def request_outcome(self, request_id: str) -> dict:
+        """What became of a start command: ``{"ok": true, "data": ...}`` or ``{"ok": false, "code", "error"}``."""
+        return self._get(f"/v1/requests/{urllib.parse.quote(request_id)}")
 
     def ticket(self) -> dict:
         """A short-lived ``?ticket=`` credential for stream, MJPEG and snapshot URLs (browsers)."""
@@ -110,8 +126,8 @@ class StationClient:
         """Torque off where the arm is, after a return to rest that could not be verified. It drops."""
         return self._post("/v1/release", {"confirm": True})
 
-    def connect(self) -> dict:
-        return self._post("/v1/connect")
+    def connect(self, clear_faults: bool = False) -> dict:
+        return self._post("/v1/connect", {"clear_faults": clear_faults})
 
     def clear_faults(self) -> dict:
         return self._post("/v1/faults/clear")

@@ -51,7 +51,7 @@ def test_status_state_and_conflicts(stack):
     assert stack.post("/v1/record/start", json={"name": "x"}).status_code == 409
     assert stack.post("/v1/stop").status_code == 200
     st = wait_state(stack, "idle")
-    assert st["last_run"]["result"] == "rest"
+    assert st["last_run"]["result"] in ("rest", "not started")   # a stop during enable cancels it
     runs = stack.get("/v1/runs").json()
     assert runs[0]["id"] == r.json()["run_id"] and runs[0]["stop_reason"] == "stopped by request"
     csv = stack.get(f"/v1/runs/{runs[0]['id']}.csv")
@@ -196,3 +196,62 @@ def test_config_defaults_are_simulated_and_loopback(tmp_path):
     (tmp_path / "tok").write_text("abc123\n")
     f.write_text("station: {host: 0.0.0.0, token_file: tok}\n")
     assert config_mod.load(f).token == "abc123"
+    for bad in ("limits: {max_temp_c: 80}", "limits: {max_temp_c: .nan}", "limits: {temp_exempt: [gripper]}"):
+        f.write_text(bad + "\n")
+        with pytest.raises(config_mod.ConfigError):
+            config_mod.load(f)
+
+
+def test_start_commands_carry_a_request_id(stack, cfg):
+    cfg.api_grace_s = 1.0   # the API's heartbeats keep a run longer than this going
+    r = stack.post("/v1/run", json={"trajectory": "short", "loops": 3, "request_id": "mine-1"})
+    assert r.status_code == 200 and r.json()["request_id"] == "mine-1"
+    out = stack.get("/v1/requests/mine-1").json()
+    assert out["ok"] and out["data"]["run_id"] == r.json()["run_id"]
+    assert stack.get("/v1/requests/unknown").status_code == 404
+    assert stack.post("/v1/run", json={"request_id": "bad id!"}).status_code == 422
+    st = wait_state(stack, "idle", timeout=20)
+    assert st["last_run"]["stop_reason"] == "completed 3 loops"
+
+
+def test_api_loss_stops_a_run(cfg, robot, store):
+    """A run whose API process stops heartbeating returns to rest after station.api_grace_s."""
+    import json
+    import socket
+    cfg.api_grace_s = 1.0
+    stop = threading.Event()
+    t = threading.Thread(target=serve, args=(cfg, robot, stop), daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not cfg.socket_path.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(str(cfg.socket_path))
+        f = sock.makefile("rwb")
+
+        def status():
+            while True:
+                m = json.loads(f.readline())
+                if m.get("type") == "status":
+                    return m
+
+        while status()["state"] != "idle":
+            assert time.monotonic() < deadline
+        f.write(b'{"cmd": "heartbeat"}\n{"id": 1, "cmd": "run", "args": {"trajectory": "short"}}\n')
+        f.flush()
+        started = time.monotonic()
+        seen_running = False
+        while True:                       # no more heartbeats from here on
+            st = status()
+            seen_running |= st["state"] == "running"
+            if st["state"] == "idle" and seen_running:
+                break
+            assert time.monotonic() - started < 20, st
+        assert st["last_run"]["stop_reason"].startswith("the API process was silent")
+        assert st["last_run"]["result"] == "rest" and time.monotonic() - started >= 1.0
+        sock.close()
+    finally:
+        stop.set()
+        t.join(timeout=20)

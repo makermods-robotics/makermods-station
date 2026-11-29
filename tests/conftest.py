@@ -81,6 +81,29 @@ class Driver:
                 break
             self.worker.step()
             time.sleep(0.005)
+        if not self.worker.done:     # a test that left the arm holding: force the exit, release the sim
+            self.worker.request_shutdown()
+            self.worker.step()
+        if self.worker.robot.torque_owned:
+            self.worker.robot.release()
+
+
+def drop_frames(sim, joint, kind, then=None):
+    """Make a simulated motor ignore frames of ``kind`` ("disable", ...): no reply, no effect.
+    ``then(motor)`` runs when one arrives."""
+    from maker_arm._sim_motor import classify
+    m = sim.motor(joint)
+    orig = m.handle
+
+    def handle(can_id, data):
+        if m.online and classify(can_id, data)[0] == kind:
+            if then is not None:
+                then(m)
+            return []
+        return orig(can_id, data)
+
+    m.handle = handle
+    return lambda: setattr(m, "handle", orig)
 
 
 @pytest.fixture

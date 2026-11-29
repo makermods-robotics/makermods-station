@@ -25,23 +25,39 @@ class Robot(Protocol):
     type: str
     joint_names: list[str]
     limits: list[tuple[float, float]]    # rad, per joint
+    temp_limits: list[Optional[float]]   # °C, per joint: the robot's own stop temperature, if it has one
+    tick_stall_s: float                  # a control loop silent this long counts as stalled
 
-    def connect(self) -> None: ...
-    def disconnect(self) -> None: ...
+    def connect(self, clear_faults: bool = False) -> None:
+        """Find the motors and read them. Never changes torque; ``clear_faults`` clears motor faults."""
+    def disconnect(self) -> None:
+        """Close the connection; refused while torque_owned."""
     def read_idle(self) -> bool:
         """Torque off: fetch fresh feedback (blocking, a few ms). True if every joint answered."""
     def sample(self) -> Sample: ...
     @property
-    def torque_on(self) -> bool: ...
+    def torque_owned(self) -> bool:
+        """This process's control session has torque on."""
+    def torque_report(self, fresh_s: float) -> list[str]:
+        """Per joint, from the motor's own latest reply: "on", "off", "stale" or "unreported"."""
+    @property
+    def unconfirmed_disable(self) -> list[str]:
+        """Joints whose last torque-off was not acknowledged."""
     @property
     def fault(self) -> Optional[str]:
         """Why the robot's own safety layer stopped it (it then holds), or None."""
     @property
     def ticks(self) -> int:
         """Control-loop iterations so far (increases only while torque is on)."""
+    def tick_age(self) -> float:
+        """Seconds since the control loop last ran (inf: not this session)."""
     def tick_gap_max(self) -> float:
         """Longest gap between control-loop iterations since the last call, s."""
-    def enable(self) -> None: ...
+    def read_watchdogs(self) -> dict[str, Optional[float]]:
+        """Each joint's motor-side command watchdog, ms (0 off, None unknown). Read-only."""
+    def enable(self, speed: Optional[float] = None, cancel=None) -> None:
+        """Torque on holding the measured pose; ``speed`` caps motion until the first target,
+        ``cancel`` (a threading.Event) aborts an enable in progress, releasing what it turned on."""
     def command(self, q: list[float], speed: Optional[float]) -> bool:
         """Joint targets (rad), each joint capped at ``speed`` rad/s (None: the robot's limit)."""
     def stop(self) -> bool:

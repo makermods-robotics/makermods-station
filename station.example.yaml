@@ -7,6 +7,11 @@ station:
   loop_hz: 100               # worker loop: trajectory feed, stop checks, state publish
   idle_hz: 100               # torque-off reads; a 7-motor read takes ~11 ms, so ~85 Hz in practice
   log_hz: 50                 # per-run CSV rows
+  run_log_max_mb: 500        # a run's CSV stops growing here (the summary keeps updating)
+  min_free_mb: 1024          # no run starts with less free disk; CSV rows stop below half of it
+  max_recording_s: 600       # a recording is saved and ended at this length
+  api_grace_s: 5             # a run stops when the API process is silent this long
+  reconnect_s: 3             # retry an offline robot (read-only, never enables)
 
 robot:
   type: maker_arm
@@ -15,8 +20,7 @@ robot:
   port: gs_usb:0027002E4146570520313238
 
 limits:
-  max_temp_c: 70             # stop a run when any joint reaches this
-  temp_exempt: [gripper]     # the gripper keeps the SDK's own 55 °C limit
+  max_temp_c: 70             # stop a run when any joint reaches this (at most 70; the gripper keeps the SDK's 55)
   max_speed: 1.5             # largest playback speed factor
   max_joint_speed_deg_s: 90  # refuse a run whose trajectory is faster than this
   approach_speed_deg_s: 20   # move to the first waypoint
