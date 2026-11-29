@@ -53,3 +53,25 @@ def test_a_blocked_event_loop_gets_only_the_newest_frame():
     captured, handed, newest, seq = asyncio.run(scenario())
     assert captured >= 15 and handed <= 2, (captured, handed)
     assert newest >= seq - 2
+
+
+def test_a_watcher_is_not_stranded_when_the_exit_hand_back_runs_before_the_thread_dies():
+    """The capture thread hands its exit back to the event loop and is still alive for a moment
+    after that: a watcher arriving around then must still get a capture thread."""
+
+    async def scenario():
+        cam = video.Camera(CameraConfig(id="t", device="test", fps=30), asyncio.get_running_loop())
+        real = cam._capture
+        cam._capture = lambda: (real(), time.sleep(0.5))   # alive after the hand-back
+        cam.watch()
+        assert await cam.next_frame(-1, timeout=2) is not None
+        cam.unwatch()
+        cam._idle_stop()
+        await asyncio.sleep(0.2)     # the hand-back has run; the old thread still lives
+        cam.watch()
+        last = cam.latest.seq if cam.latest else -1
+        frame = await cam.next_frame(last, timeout=2)
+        cam.shutdown()
+        return frame
+
+    assert asyncio.run(scenario()) is not None

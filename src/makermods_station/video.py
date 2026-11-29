@@ -114,6 +114,9 @@ class Camera:
         self._seq = 0
         self._new = asyncio.Event()
         self._thread: Optional[threading.Thread] = None
+        # Owned by the event loop: True from starting a capture thread until its exit is handed back
+        # here (not thread.is_alive(), which can still be true when that hand-back runs).
+        self._capturing = False
         self._stop = threading.Event()
         self._closed = False
         self._linger: Optional[asyncio.TimerHandle] = None
@@ -130,7 +133,7 @@ class Camera:
 
     @property
     def active(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        return self._capturing
 
     def info(self) -> dict:
         dev = self.cfg.device
@@ -152,14 +155,19 @@ class Camera:
         self._ensure_capture()
 
     def _ensure_capture(self) -> None:
-        if not self.active and not self._closed:
+        if not self._capturing and not self._closed:
+            self._capturing = True
             self._stop.clear()
             self._thread = threading.Thread(target=self._capture, name=f"camera-{self.cfg.id}", daemon=True)
             self._thread.start()
 
     def _capture_exited(self, thread: threading.Thread) -> None:   # on the event loop
-        # A watcher that arrived after the stop signal but before the thread saw it.
-        if self._thread is thread and self.watchers > 0:
+        """The capture thread is done with the camera: ownership comes back here, and a watcher
+        that arrived after the stop signal gets a new thread."""
+        if self._thread is not thread:
+            return
+        self._capturing = False
+        if self.watchers > 0:
             self._ensure_capture()
 
     def unwatch(self) -> None:
