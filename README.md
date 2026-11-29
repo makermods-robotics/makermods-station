@@ -257,6 +257,8 @@ run log, invalid and clipped trajectories, a silent worker that holds the arm (n
 forced), overlapping stations, expired tickets and the camera reconnect and exit races.
 
 Tested on a Maker Arm v2 on a Jetson Orin (2026-11-29): read-only idle (every motor reporting
-torque off, watchdogs read back as J1/J4-J6 1000 ms, J2/J3 200 ms, gripper 300 ms), the default
-trajectory at speed 0.5 (187 Hz control loop), stop from the CLI, and a stop on daemon shutdown,
-each ending at rest with torque confirmed off.
+reset mode, watchdogs read back as J1/J4-J6 1000 ms, J2/J3 200 ms, gripper 300 ms; a second daemon
+for the same station refused), the default trajectory at speed 0.5 (control loop 180-197 Hz, longest
+gap between iterations 23 ms), stop from the CLI, a stop on daemon shutdown, a hand-guided
+recording (35 s at 83 Hz) played back at speed 0.5, and the temperature stop with the limit
+lowered to 38 °C; each ended at rest with torque confirmed off.
