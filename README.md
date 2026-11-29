@@ -11,22 +11,24 @@ Other arms plug in behind `makermods_station.robots.Robot`.
 
 ## How it works
 
-`mm-daemon` starts two processes and restarts the API if it exits:
+Two processes, run as two systemd user services:
 
-- **Arm worker** — the only process that talks to the CAN adapter. Torque off, it reads all
+- **Arm worker** (`mm-worker`) — the only process that talks to the CAN adapter. Torque off, it reads all
   joints with the SDK's `Arm.refresh()`. During a run the SDK's 200 Hz control loop drives the
   motors while the worker feeds interpolated trajectory targets, applies the stop rules and
   writes the run log. It counts the control loop's ticks and reports the measured rate.
-- **API server** (FastAPI/uvicorn, `nice +5`) — REST, the WebSocket stream, cameras. It talks to
-  the worker over a Unix socket, so web or camera load cannot stall the control loop. It binds its
-  HTTP port before it connects to the worker, then sends the worker a heartbeat; a run stops
-  (returning to rest) when the API has been silent for `station.api_grace_s` (5 s, longer than an
-  API restart), so a run never goes on with nothing able to stop it.
+- **API server** (`mm-api`, FastAPI/uvicorn, `nice +5`) — REST, the WebSocket stream, cameras. It
+  talks to the worker over a Unix socket, so web or camera load cannot stall the control loop. It
+  binds its HTTP port before it connects to the worker, then sends the worker a heartbeat every
+  0.5 s. A run stops (returning to rest) when no heartbeat has arrived for `station.api_grace_s`
+  (5 s, longer than an API restart), and torque never comes on without a recent one, so a run never
+  goes on with nothing able to stop it.
 
-One daemon per station (per port): a second daemon for the same port, or a new daemon while a
-worker from an earlier one is still running, refuses to start. Each start gets a fresh instance id
-that the API must present to the worker before the worker takes any command or heartbeat from it,
-so stations sharing a runtime directory never talk to each other's worker.
+One worker per station (per port). The running worker writes its identity (socket, a fresh
+instance id, robot type, profile and backend) to `$XDG_RUNTIME_DIR/makermods-station/worker-<port>.json`.
+The API takes the socket and instance from there, not from its own config, and the worker accepts
+nothing from an API whose instance or robot fields differ: an API configured for simulated motors
+never talks to a hardware worker.
 
 Cameras capture only while someone watches. MJPEG frames are forwarded exactly as the camera
 encoded them (no decode or re-encode); each client gets the newest frame, so slow clients drop
@@ -40,38 +42,46 @@ frames instead of falling behind.
 | `idle` | connected, and every motor's own latest reply says torque off |
 | `recording` | torque off, sampling a hand-guided motion |
 | `running` | phases `enabling`, `approach` (slowly to the first waypoint), `playing` |
-| `stopping` | returning to the pose torque came on at, then torque off |
+| `stopping` | returning to the folded rest pose, then torque off once verified there |
 | `fault` | torque off; a motor fault or a stop to acknowledge (`mm faults clear`) |
-| `recovery` | torque on or unconfirmed outside a run: the return to rest could not be verified (the arm holds), motors did not confirm a torque off, or motors were found holding at connect |
+| `recovery` | torque on or unconfirmed outside a run: the arm could not be verified at rest (it holds), motors did not confirm a torque off, motors were found holding at connect, or an internal error left them possibly holding |
 
 `torque` in the status is `on`, `off` or `unknown`. It is `off` only when every motor has freshly
-reported reset (disabled) mode (the v2 motors report their mode); calibration or any other mode, an
-acknowledged disable, or the SDK's state alone never counts. Old firmware reports no mode: with
-`robot.allow_unreported_torque` such a motor counts as off only after this session saw it acknowledge
-a torque-off (never just after connecting). A motor that still reports torque on, or stops answering, after a stop or release puts the
+reported reset (disabled) mode (the v2 motors report their mode); run, calibration or any other mode
+bits, an acknowledged disable, or the SDK's state alone never make it off. Old firmware reports no
+mode: with `robot.allow_unreported_torque` such a motor (reset-mode bits, no parameter support)
+counts as off only after this session saw it acknowledge a torque-off (never just after connecting). A motor that still reports torque on, or stops answering, after a stop or release puts the
 station in `recovery`, and so does any internal error that leaves the arm possibly holding. From
 `recovery`, `mm stop` retries the return to rest (when this worker's session holds the arm) and
 `mm release --yes` turns torque off where the arm is; neither happens on its own.
 
-A run starts only from the folded rest pose: shoulder_lift, elbow_flex, wrist_flex and wrist_yaw
-within `robot.rest_tolerance_deg` (5°) of 0 (`robot.rest_pose_deg` overrides it; the pan and the
-wrist roll cannot drop the arm and may sit anywhere). The SDK returns to the
-pose torque came on at and releases torque there, so a run started from a raised pose would end by
-dropping the arm from it; such a start gets 409.
+### Release policy
+
+Torque goes off only at the folded rest pose: shoulder_lift, elbow_flex, wrist_flex and wrist_yaw at
+0 (`robot.rest_pose_deg` sets another pose; the pan and the wrist roll cannot drop the arm). Every
+stop (end of a run, `mm stop`, shutdown) drives the arm there, the other joints back to where torque
+came on, and turns torque off only when a reading taken after the return has every rest joint
+within `robot.rest_tolerance_deg` (5°). Otherwise the arm keeps holding in `recovery` until an
+operator acts: `mm stop` retries the return, `mm release --yes` drops it where it is.
+
+A run starts only from that pose (409 otherwise). It is checked on a fresh reading right before
+torque comes on and before every enable frame, together with the request deadline and the API
+heartbeat, and once more on the pose the SDK recorded when torque came on.
 
 A run stops by itself when its loops are done, when any joint reaches `limits.max_temp_c` (at most
 70 °C; the gripper stops at the SDK's 55 °C) or has no fresh temperature, on any SDK fault, when the
 SDK control loop stops ticking or has paused for more than 100 ms between iterations (even a pause
 that has ended: it is latched and checked before every waypoint), when the API goes silent, when the run log cannot be written, or
 when a joint stalls (commanded away from where it is, not moving, pushing, for 0.5 s; also during
-the approach). It then returns to rest and confirms torque off. Every run writes `runs/<id>.csv`
+the approach). It then returns to rest as above. A waypoint is refused, and the run stops, when the
+control loop has paused since the last one; that check and the submission are atomic. Every run writes `runs/<id>.csv`
 (~50 Hz: per joint q, cmd, dq, tau, temp, fault; the stop reason on the last row; it stops growing at
 `station.run_log_max_mb` or when free disk falls below half of `station.min_free_mb`) and
 `runs/<id>.json` (summary, peaks, loop rate). No run starts with less than `station.min_free_mb` free.
 
 A recording ends and is saved at `station.max_recording_s`; it is discarded if any joint's reading
-is missing for 0.25 s (power loss), or if the station took no sample for 0.25 s (a pause), since
-either would leave a jump in it.
+is missing for 0.25 s (power loss), or if the station took no usable sample for 0.25 s (a pause, or
+readings without a position), also when it is stopped, since either would leave a jump in it.
 
 ## Install
 
@@ -86,7 +96,7 @@ python3 -m venv .venv
 cp station.example.yaml station.yaml          # set the adapter serial and camera paths
 ```
 
-Without `--config` the daemon runs simulated motors and listens on 127.0.0.1 only. Real hardware
+Without `--config` the station runs simulated motors and listens on 127.0.0.1 only. Real hardware
 needs a config file with `robot.backend` set; listening beyond loopback (`station.host: 0.0.0.0`
 for the LAN or tailnet) needs `station.token` or `station.token_file`.
 
@@ -96,30 +106,28 @@ same while a camera stays in the same port.
 
 ## Run
 
-```bash
-.venv/bin/mm-daemon --config station.yaml     # foreground; Ctrl-C brings a running arm to rest first
-```
-
-As a systemd user service:
+As systemd user services (`station.yaml` in the checkout):
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp systemd/makermods-station.service ~/.config/systemd/user/
+cp systemd/makermods-station* ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user start makermods-station      # `enable` to start it at boot
-journalctl --user -u makermods-station -f
+systemctl --user start makermods-station.target     # both; `enable` it to start at login
+systemctl --user stop makermods-station.target      # worker first (arm to rest), then the API
+systemctl --user restart makermods-station-api      # the API alone; never touches the worker
+journalctl --user -u makermods-station-worker -u makermods-station-api -f
 ```
 
-`robot.backend: mock` (the default) runs the daemon against simulated motors.
+The worker unit has no stop timeout, never gets SIGKILL and is never restarted automatically: a
+stop waits for the arm to reach rest, and if it cannot, keeps waiting (with the API still up) until
+`mm stop` brings it there or `mm release --yes` drops it. A worker that crashed stays down until
+someone starts it. The API unit restarts on failure.
 
-Stopping the daemon (Ctrl-C, `systemctl stop`) returns a running arm to rest and confirms torque off
-before the worker exits. If the arm cannot get to rest it keeps holding and the stop waits, with the
-API still up, until `mm stop` brings it to rest or `mm release --yes` drops it; so the unit has no
-stop timeout. A second Ctrl-C (or `systemctl kill`) forces the exit: the worker exits at once and
-leaves a powered arm to its motor watchdogs, and is killed if it is still running 3 s later. The
-worker tells the daemon every 0.5 s, over a pipe, that it is alive and whether it may be holding the
-arm; without a forced stop the daemon kills it only when those reports have stopped for 10 s (hung
-or suspended) and the last one said it was not holding.
+**Forced kill** (drops a powered arm: J2/J3 go limp ~200 ms after commands stop; support it first):
+`systemctl --user kill --signal=SIGKILL makermods-station-worker`.
+
+For development with simulated motors, `.venv/bin/mm-daemon` runs both in the foreground (Ctrl-C
+stops the worker and waits for it; it never kills it). It refuses a hardware config.
 
 ## CLI
 
@@ -144,7 +152,7 @@ mm record stop
 mm traj ls | mm traj show wave | mm traj rm wave
 mm runs ls | mm runs show ID | mm runs pull ID -o run.csv
 mm faults clear                               # torque must be off
-mm release --yes                              # recovery: torque off where the arm is (it drops)
+mm release --yes                              # recovery: torque off where the arm is (it DROPS)
 mm connect                                    # retry an offline robot now (--clear-faults clears motor faults)
 ```
 
@@ -200,9 +208,8 @@ fragment: `http://host:8700/#token=...`.
 
 A run or record start the worker reaches more than 8 s after the API received it is refused (408),
 and so is a run whose start checks (disk, run log) take it past that point, so a request that timed
-out at the API (504) never starts later; its `request_id` tells what happened. Just before torque
-comes on the worker checks the deadline, the API heartbeat and the rest pose again, and an enable
-in progress is cancelled when the API goes silent.
+out at the API (504) never starts later; its `request_id` tells what happened. The deadline, the API
+heartbeat and the rest pose are checked again before every enable frame.
 
 ## Trajectories
 
@@ -210,13 +217,13 @@ in progress is cancelled when the API goes silent.
 trajectory does not name hold their pose from the start of the run. A run enables at the measured
 pose, moves to the first waypoint at `approach_speed_deg_s`, then plays at the recorded timing ×
 `speed`. A trajectory loops without a transition only when its end is within 1° of its start and
-that step, taken in one worker loop period, is under the speed limit; otherwise the arm moves back to the
+every command step that can straddle the wrap (one worker loop period, `station.loop_hz`, at any
+playback speed) is under the speed limit; otherwise the arm moves back to the
 first waypoint between loops. Runs are refused, before torque comes on, when a joint is named twice
 or is not on the robot, would leave its limits by more than 10° (samples just past a limit, such as
 the rest pose, are clipped to it), or would move faster than `max_joint_speed_deg_s` at the requested
 speed between any two samples. Playback interpolates the clipped samples, so what is checked is
-exactly what is commanded. The step from the end back to the start of a seamless loop is taken
-within one worker loop period (`station.loop_hz`) at any playback speed, and is checked that way.
+exactly what is commanded.
 
 The built-in `default` is an 8 s multi-joint sine (10–15° amplitudes, at most 24°/s) around a
 raised pose (shoulder_lift −20°, elbow_flex +25°: the tool about 10 cm above rest), with the tool
@@ -228,10 +235,9 @@ point staying above its rest height. The gripper holds.
   e-stop in reach whenever a run is possible.
 - **Recording turns nothing on, but torque is off:** someone must hold the arm the whole time
   and put it back at rest before stopping the recording.
-- **Stop returns to rest first.** Torque goes off only after the SDK verifies the arm is back at
-  the pose it was enabled at, and the station reports it off only when every motor says so. If it
-  cannot (a faulted joint), the arm keeps holding and the station reports `recovery`: `mm stop`
-  retries, `mm release --yes` drops it (support it first). Shutting down never releases it.
+- **Torque goes off only at rest.** See the release policy: if the arm cannot be verified at rest
+  (a faulted joint), it keeps holding and the station reports `recovery`: `mm stop` retries,
+  `mm release --yes` drops it (support it first). Shutting down never releases it elsewhere.
 - **Loss of control drops the arm.** The Maker Arm v2 motors turn torque off when commands stop:
   J2/J3 within ~200 ms (as shipped; J1, J4-J6 after 1 s, the gripper after 0.5 s). If the worker
   is killed, hangs, or its control loop stalls, the shoulder and elbow go limp almost at once. Run
@@ -248,17 +254,12 @@ point staying above its rest height. The gripper holds.
 
 Tests cover the run state machine, stop rules, 409s, recording and playback, the WebSocket stream,
 MJPEG and the client, all against the SDK's simulated motors, plus injected faults: a return to rest
-that fails at shutdown, lost torque-off acknowledgements, calibration-mode replies, old firmware
-without an acknowledged torque-off, a stop during enable, expired start commands and slow start
-checks, loss of the API process (also during an enable, and an API that cannot bind its port), a
-stalled control loop and a pause that has already ended, failures while settling a stop, a raised
-start pose, feedback loss while idle, recording and in recovery, a pause while recording, a failing
-run log, invalid and clipped trajectories, a silent worker that holds the arm (never killed unless
-forced), overlapping stations, expired tickets and the camera reconnect and exit races.
-
-Tested on a Maker Arm v2 on a Jetson Orin (2026-11-29): read-only idle (every motor reporting
-reset mode, watchdogs read back as J1/J4-J6 1000 ms, J2/J3 200 ms, gripper 300 ms; a second daemon
-for the same station refused), the default trajectory at speed 0.5 (control loop 180-197 Hz, longest
-gap between iterations 23 ms), stop from the CLI, a stop on daemon shutdown, a hand-guided
-recording (35 s at 83 Hz) played back at speed 0.5, and the temperature stop with the limit
-lowered to 38 °C; each ended at rest with torque confirmed off.
+that fails, or reports success away from rest, lost torque-off acknowledgements, run, calibration
+and undefined mode bits (also with the old-firmware override), a stop during enable, the arm lifted
+during the start checks or inside the enable, an expired deadline or API lease inside the enable,
+loss of the API process, a stalled control loop, a pause that has already ended and one that lands
+between the check and the waypoint, failures while settling a stop or after connecting, feedback
+loss while idle, recording and in recovery, gaps and unusable samples in a recording, a failing run
+log, invalid, clipped and wrapping trajectories, an API configured for another robot or backend,
+overlapping stations, a launcher that never kills its worker, expired tickets and the camera
+reconnect and exit races.
