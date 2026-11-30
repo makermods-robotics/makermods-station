@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from makermods_station.client import StationClient
+from makermods_station.client import StationClient, StationError
 
 
 def _free_port() -> int:
@@ -82,13 +82,21 @@ def test_the_launcher_never_kills_a_worker(tmp_path):
             time.sleep(1.0)
         assert proc.poll() is None and Path(f"/proc/{pid}").exists()
         assert "never killed from here" in (tmp_path / "daemon.log").read_text()
-        os.kill(pid, signal.SIGCONT)     # it resumes after a 3 s freeze: its motors faulted, so it holds
+        os.kill(pid, signal.SIGCONT)     # it resumes after a 3 s freeze and stops the run itself
+        # Either it brings the arm to rest and exits, or (motors faulted by the freeze) it holds in recovery
+        # until the operator releases it through the API that stays up meanwhile. Never a kill.
         deadline = time.monotonic() + 30
-        while client.status().get("state") != "recovery":
-            assert time.monotonic() < deadline and proc.poll() is None
+        while proc.poll() is None:
+            assert time.monotonic() < deadline
+            try:
+                if client.status().get("state") == "recovery":
+                    client.release()
+            except StationError:
+                pass                     # the API is going down with a worker that exited by itself
             time.sleep(0.2)
-        client.release()                 # the operator, through the API that stays up meanwhile
-        assert proc.wait(60) == 0
+        assert proc.returncode == 0
+        log = (tmp_path / "daemon.log").read_text()
+        assert "worker exited (status 0)" in log and "killed" not in log.replace("never killed", "")
     finally:
         if Path(f"/proc/{pid}").exists():
             os.kill(pid, signal.SIGCONT)
