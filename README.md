@@ -118,6 +118,10 @@ systemctl --user restart makermods-station-api      # the API alone; never touch
 journalctl --user -u makermods-station-worker -u makermods-station-api -f
 ```
 
+`systemctl --user stop makermods-station.target` can return while the worker is still bringing the
+arm to rest (it shows `deactivating`). Wait until `systemctl --user is-active makermods-station-worker`
+says `inactive` before cutting motor power.
+
 The worker unit has no stop timeout, never gets SIGKILL and is never restarted automatically: a
 stop waits for the arm to reach rest, and if it cannot, keeps waiting (with the API still up) until
 `mm stop` brings it there or `mm release --yes` drops it. A worker that crashed stays down until
@@ -263,3 +267,8 @@ loss while idle, recording and in recovery, gaps and unusable samples in a recor
 log, invalid, clipped and wrapping trajectories, an API configured for another robot or backend,
 overlapping stations, a launcher that never kills its worker, expired tickets and the camera
 reconnect and exit races.
+
+Tested on a Maker Arm v2 (RS00 firmware 0.0.3.36, RS10P 0.10.0.4) on 2026-11-30 with the systemd units:
+a 2-loop default run, `mm stop` mid-run, `systemctl --user stop makermods-station.target` mid-run
+(ended at rest), an API restart mid-run (run continued), playback of a hand recording, and the
+temperature auto-stop with a lowered limit.
