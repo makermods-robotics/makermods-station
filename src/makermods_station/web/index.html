@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maker Arm station</title>
+<link rel="stylesheet" href="/static/style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.185.1/build/three.module.js",
+    "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.185.1/examples/jsm/",
+    "urdf-loader": "https://cdn.jsdelivr.net/npm/urdf-loader@0.13.1/src/URDFLoader.js"
+  }
+}
+</script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">Maker Arm station <small id="version"></small></div>
+  <div class="pills">
+    <span class="pill" id="conn" title="Connection to the station">connecting</span>
+    <span class="pill" id="state" title="Station state">–</span>
+    <span class="pill" id="torque" title="Motor torque">torque –</span>
+    <span class="pill quiet" id="loop" title="Arm control-loop rate">– Hz</span>
+  </div>
+</header>
+<div class="message" id="message" hidden></div>
+
+<main class="grid">
+  <section class="card viewer-card">
+    <div class="card-head"><h2>Robot</h2><span class="hint" id="viewer-note">loading model…</span></div>
+    <div id="viewer"></div>
+  </section>
+
+  <section class="card controls-card">
+    <div class="card-head"><h2>Stress test</h2><span class="hint" id="run-info"></span></div>
+    <div class="form">
+      <label>Trajectory <select id="traj"></select></label>
+      <label>Speed <input id="speed" type="number" min="0.05" max="1" step="0.05" value="0.85"></label>
+      <label>Loops <input id="loops" type="number" min="1" step="1" placeholder="until stopped"></label>
+    </div>
+    <div class="buttons">
+      <button class="primary" id="run-start">Start stress test</button>
+      <button class="danger" id="run-stop">Stop</button>
+    </div>
+
+    <div class="card-head sub"><h2>Record a trajectory</h2><span class="hint" id="rec-info"></span></div>
+    <div class="form">
+      <label>Name <input id="rec-name" type="text" placeholder="e.g. stress2" pattern="[A-Za-z0-9_-]+"></label>
+    </div>
+    <div class="buttons">
+      <button id="rec-start">Start recording</button>
+      <button id="rec-stop">Stop recording</button>
+    </div>
+    <p class="note">Recording turns torque <b>off</b>: hold the arm, guide it, and finish at the folded rest pose.</p>
+
+    <div class="recovery" id="recovery" hidden>
+      <div class="card-head sub"><h2>Recovery</h2></div>
+      <div class="buttons">
+        <button id="btn-connect">Reconnect</button>
+        <button id="btn-clear">Clear faults</button>
+        <button class="danger" id="btn-release">Release torque…</button>
+      </div>
+    </div>
+
+    <div class="last" id="last-run"></div>
+  </section>
+
+  <section class="card joints-card">
+    <div class="card-head"><h2>Actuators</h2><span class="hint">limit <span id="temp-limit">70</span> °C</span></div>
+    <table class="joints">
+      <thead><tr><th>Joint</th><th class="num">Position</th><th class="num">Torque</th><th>Temperature</th><th class="num">Peak</th></tr></thead>
+      <tbody id="joints"></tbody>
+    </table>
+  </section>
+
+  <section class="card chart-card">
+    <div class="card-head"><h2>Temperature</h2><span class="hint">last 15 min</span></div>
+    <canvas id="chart"></canvas>
+    <div class="legend" id="legend"></div>
+  </section>
+
+  <section class="card cams-card">
+    <div class="card-head"><h2>Cameras</h2></div>
+    <div class="cams" id="cams"></div>
+  </section>
+</main>
+
+<div class="toasts" id="toasts"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -45,6 +46,7 @@ WORKER_SILENT_S = 2.5      # no push from the worker for this long: its data is 
 SAMPLE_STALE_S = 1.0       # a joint sample older than this is not served as current
 TICKET_TTL_S = 60.0
 REQUEST_ID = r"^[A-Za-z0-9_-]{1,64}$"
+WEB_DIR = Path(__file__).parent / "web"   # the dashboard (static files)
 
 
 class RunBody(BaseModel):
@@ -199,11 +201,11 @@ def create_app(cfg: config_mod.StationConfig) -> FastAPI:
         return (st.get("robot") or {}).get("joints") or []
 
     # ── pages ──
-    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-    async def index() -> str:
-        cams = "".join(f'<figure><img data-src="/v1/cameras/{c.id}/mjpeg" width="320"><figcaption>{c.id}</figcaption>'
-                       f"</figure>" for c in cfg.cameras)
-        return _INDEX.replace("{cams}", cams).replace("{version}", __version__)
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html", media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     # ── robot state ──
     @app.get("/v1/status", dependencies=auth)
@@ -493,44 +495,6 @@ async def _drain(ws: WebSocket) -> None:
                 return
     except (WebSocketDisconnect, RuntimeError):
         return
-
-
-_INDEX = """<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>makermods-station</title>
-<style>body{font:15px system-ui,sans-serif;margin:16px;background:#fafafa;color:#222}
-figure{display:inline-block;margin:0 12px 12px 0}img{background:#ddd;max-width:100%}
-pre{background:#fff;border:1px solid #ddd;padding:8px;overflow:auto}
-@media (prefers-color-scheme: dark){body{background:#151515;color:#ddd}pre{background:#222;border-color:#333}}</style>
-</head><body>
-<h1>makermods-station <small>{version}</small></h1>
-<p>The dashboard is not built yet. Use the CLI (<code>mm</code>), the API (<a href="/docs">/docs</a>)
-or <a href="/v1/status">/v1/status</a>.</p>
-{cams}
-<pre id="s">connecting…</pre>
-<script>
-// With a station token, open this page as /#token=<token>: the fragment never leaves the browser;
-// the page trades it for a short-lived ticket for the stream and camera URLs.
-(async () => {
-  const token = new URLSearchParams(location.hash.slice(1)).get("token");
-  let q = "";
-  if (token) {
-    const r = await fetch("/v1/tickets", {method: "POST", headers: {Authorization: `Bearer ${token}`}});
-    if (!r.ok) { document.getElementById("s").textContent = `token refused (${r.status})`; return; }
-    q = `ticket=${encodeURIComponent((await r.json()).ticket)}`;
-  }
-  document.querySelectorAll("img[data-src]").forEach(img => { img.src = img.dataset.src + (q ? `?${q}` : ""); });
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/v1/stream?rate=10${q ? `&${q}` : ""}`);
-  let status = {}, joints = {};
-  ws.onmessage = (e) => { const m = JSON.parse(e.data);
-    if (m.type === "status") status = m; else if (m.type === "joints") joints = m;
-    document.getElementById("s").textContent = JSON.stringify({state: status.state, phase: status.phase,
-      torque: status.torque, loop_hz: status.loop_hz, fault: status.fault, run: status.run,
-      q_deg: (joints.q || []).map(v => v === null ? null : +(v * 57.2958).toFixed(1))}, null, 1); };
-})();
-</script></body></html>
-"""
 
 
 def main(argv: Optional[list[str]] = None) -> int:

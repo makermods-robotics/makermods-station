@@ -392,3 +392,12 @@ def test_an_api_that_cannot_bind_never_reaches_the_worker(cfg, robot, store, mon
         busy.close()
         stop.set()
         t.join(timeout=20)
+
+
+def test_dashboard_is_served(stack):
+    page = stack.get("/")
+    assert page.status_code == 200 and "text/html" in page.headers["content-type"]
+    assert "/static/app.js" in page.text and "Start stress test" in page.text
+    for name, kind in (("app.js", "javascript"), ("style.css", "css")):
+        r = stack.get(f"/static/{name}")
+        assert r.status_code == 200 and kind in r.headers["content-type"]
