@@ -204,6 +204,8 @@ async function download(path, filename) {
 }
 
 // ── actuators ──
+const fixed = (v, n) => { const t = v.toFixed(n); return /^-0\.?0*$/.test(t) ? t.slice(1) : t; };
+
 function limitFor(name) {
   if (S.limits[name] !== undefined) return S.limits[name];
   return name === "gripper" ? 55 : 70;
@@ -239,8 +241,8 @@ function renderJoints() {
     const tr = rows[i];
     if (!tr) return;
     const q = S.q && S.q[i], tau = S.tau && S.tau[i], t = S.temp && S.temp[i];
-    tr.querySelector(".q").textContent = q === null || q === undefined ? "–" : `${(q * DEG).toFixed(1)}°`;
-    tr.querySelector(".tau").textContent = tau === null || tau === undefined ? "–" : `${tau.toFixed(2)} N·m`;
+    tr.querySelector(".q").textContent = q === null || q === undefined ? "–" : `${fixed(q * DEG, 1)}°`;
+    tr.querySelector(".tau").textContent = tau === null || tau === undefined ? "–" : `${fixed(tau, 2)} N·m`;
     const lim = limitFor(n);
     const fill = tr.querySelector(".fill");
     if (t === null || t === undefined) {
@@ -441,7 +443,7 @@ function startViewer() {
   const material = new THREE.MeshStandardMaterial({ color: 0x5b6470, metalness: 0.15, roughness: 0.6 });
   const loader = new URDFLoader();
   loader.fetchOptions = { headers: HEADERS };
-  loader.loadMeshCb = (path, _manager, done) => {
+  loader.loadMeshCb = (path, _manager, _urdfMaterial, done) => {
     fetch(path, { headers: HEADERS })
       .then((r) => { if (!r.ok) throw new Error(`${r.status} ${path}`); return r.arrayBuffer(); })
       .then((buf) => done(new THREE.Mesh(new STLLoader().parse(buf), material)))
