@@ -15,7 +15,7 @@ station:
 
 robot:
   type: maker_arm
-  profile: maker_arm_v2      # Maker Arm v2 (RS10P on J2/J3)
+  profile: maker_arm_pro     # Maker Arm Pro (RS10P on J2/J3); maker_arm_v1 for the Maker Arm
   backend: gs_usb            # mock (the default without a config file): simulated motors
   port: gs_usb:0027002E4146570520313238
   # A run starts only from the folded rest pose (shoulder_lift, elbow_flex, wrist_flex, wrist_yaw at 0,

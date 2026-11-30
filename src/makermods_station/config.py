@@ -30,7 +30,7 @@ class CameraConfig:
 @dataclass
 class RobotConfig:
     type: str = "maker_arm"
-    profile: str = "maker_arm_v2"
+    profile: str = "maker_arm_pro"
     backend: str = "mock"        # mock (simulated motors) | gs_usb | socketcan | slcan
     port: Optional[str] = None   # gs_usb:<serial> or a serial device
     channel: Optional[str] = None  # socketcan interface

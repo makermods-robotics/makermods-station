@@ -54,7 +54,7 @@ class SdkArm:
         self.joint_names = list(arm.joint_names)
         self.limits = [(j.lo, j.hi) for j in arm.config.joints]
         self.temp_limits = [j.max_temperature_c for j in arm.config.joints]
-        # A control loop silent this long counts as stalled (J2/J3 of the v2 drop torque after 200 ms
+        # A control loop silent this long counts as stalled (J2/J3 of the Maker Arm Pro drop torque after 200 ms
         # without commands). Simulated arms run on a loaded test machine at a lower rate.
         self.tick_stall_s = 0.5 if sim is not None else 0.1
         # The folded zero pose (per the profiles) for every joint the SDK returns to rest; see maker_arm().

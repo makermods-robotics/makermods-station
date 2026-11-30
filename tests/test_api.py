@@ -350,7 +350,7 @@ def test_an_empty_or_missing_identity_is_never_used(cfg, robot, store):
     with pytest.raises(ValueError):
         serve(cfg, robot, threading.Event(), instance="")
     cfg.identity_path.write_text('{"instance": "", "socket": "/nonexistent", "robot": "maker_arm", '
-                                 '"profile": "maker_arm_v2", "backend": "mock"}')
+                                 '"profile": "maker_arm_pro", "backend": "mock"}')
     with pytest.raises(ValueError, match="instance"):
         ipc.read_identity(cfg.identity_path)
     with TestClient(create_app(cfg)) as client:

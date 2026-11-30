@@ -545,7 +545,7 @@ class Worker:
 
     def _check_control(self, now: float) -> None:
         """While the SDK holds the arm its control loop must keep running: without commands the
-        v2's J2/J3 drop torque after ~200 ms. A pause that has already ended counts too (latched by
+        Maker Arm Pro's J2/J3 drop torque after ~200 ms. A pause that has already ended counts too (latched by
         the loop: the worker may have been paused with it)."""
         overrun = self.robot.take_overrun()
         age = self.robot.tick_age()

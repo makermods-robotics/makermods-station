@@ -6,7 +6,7 @@ trajectories in a loop to stress-test the motors, and records new trajectories b
 arm by hand. Everything goes through one HTTP/WebSocket API; the `mm` CLI and the Python
 `StationClient` are clients of it, so nothing needs a UI.
 
-Supported robot: the Maker Arm (v1 and v2) through [`maker-arm-sdk`](https://github.com/makermods-robotics/maker-arm-sdk).
+Supported robot: the Maker Arm and the Maker Arm Pro through [`maker-arm-sdk`](https://github.com/makermods-robotics/maker-arm-sdk).
 Other arms plug in behind `makermods_station.robots.Robot`.
 
 ## How it works
@@ -47,7 +47,7 @@ frames instead of falling behind.
 | `recovery` | torque on or unconfirmed outside a run: the arm could not be verified at rest (it holds), motors did not confirm a torque off, motors were found holding at connect, or an internal error left them possibly holding |
 
 `torque` in the status is `on`, `off` or `unknown`. It is `off` only when every motor has freshly
-reported reset (disabled) mode (the v2 motors report their mode); run, calibration or any other mode
+reported reset (disabled) mode (the Maker Arm Pro motors report their mode); run, calibration or any other mode
 bits, an acknowledged disable, or the SDK's state alone never make it off. Old firmware reports no
 mode: with `robot.allow_unreported_torque` such a motor (reset-mode bits, no parameter support)
 counts as off only after this session saw it acknowledge a torque-off (never just after connecting). A motor that still reports torque on, or stops answering, after a stop or release puts the
@@ -242,7 +242,7 @@ point staying above its rest height. The gripper holds.
 - **Torque goes off only at rest.** See the release policy: if the arm cannot be verified at rest
   (a faulted joint), it keeps holding and the station reports `recovery`: `mm stop` retries,
   `mm release --yes` drops it (support it first). Shutting down never releases it elsewhere.
-- **Loss of control drops the arm.** The Maker Arm v2 motors turn torque off when commands stop:
+- **Loss of control drops the arm.** The Maker Arm Pro motors turn torque off when commands stop:
   J2/J3 within ~200 ms (as shipped; J1, J4-J6 after 1 s, the gripper after 0.5 s). If the worker
   is killed, hangs, or its control loop stalls, the shoulder and elbow go limp almost at once. Run
   the arm only where it can drop safely, supervised, with the motor-power e-stop in reach. The
@@ -268,7 +268,7 @@ log, invalid, clipped and wrapping trajectories, an API configured for another r
 overlapping stations, a launcher that never kills its worker, expired tickets and the camera
 reconnect and exit races.
 
-Tested on a Maker Arm v2 (RS00 firmware 0.0.3.36, RS10P 0.10.0.4) on 2026-11-30 with the systemd units:
+Tested on a Maker Arm Pro (RS00 firmware 0.0.3.36, RS10P 0.10.0.4) on 2026-11-30 with the systemd units:
 a 2-loop default run, `mm stop` mid-run, `systemctl --user stop makermods-station.target` mid-run
 (ended at rest), an API restart mid-run (run continued), playback of a hand recording, and the
 temperature auto-stop with a lowered limit.
