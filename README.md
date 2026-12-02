@@ -290,6 +290,20 @@ mm teleop park                                                    # back to wher
 UDP packets are defined in `teleop/wire.py`: absolute joint targets in, encoder positions,
 velocities, torques, temperatures and reading ages out, both at 100 Hz and both with a keyed MAC.
 
+### Cameras during teleoperation
+
+`python -m makermods_station.media` sends USB cameras to one browser over WebRTC with hardware H.264,
+in its own process. It runs on a Jetson with the system Python (it needs only `gi` and GStreamer).
+
+```bash
+PYTHONPATH=src /usr/bin/python3 -m makermods_station.media --bind <tailnet address> --token-file token \
+  --camera top=<usb path> --camera wrist=<usb path> [--full-rate]
+```
+
+Open `http://<address>:8710/#token=<token>`; media uses UDP 8711. `--full-rate` keeps 30 fps in low
+light (a darker image) and restores the camera's setting on exit. A camera that is unplugged is
+shown as such and returns by itself.
+
 ## Development
 
 ```bash
