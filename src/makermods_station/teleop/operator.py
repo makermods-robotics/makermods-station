@@ -16,6 +16,8 @@ from ..client import StationClient, StationError
 from .wire import MAX_DATAGRAM, Channel, Command, State
 
 RATE_HZ = 100.0
+TRIGGER_PULL = math.radians(35.0)      # of the leader's gripper travel, which reads about 0 to 105 deg
+TRIGGER_LET_GO = math.radians(20.0)
 CONTROL_OPTION = 0x40000 | 0x80000
 
 
@@ -35,8 +37,16 @@ class StarSource:
 
     def __init__(self, port: str, joints: Sequence[str]):
         from metal_arm.leaders import StarLeader
+        from metal_arm.mapping import JointMapper
         self.leader = StarLeader(port)
         names = self.leader.mapper.names
+        self.trigger_joint = None if "gripper" in joints else names.index("gripper")
+        if self.trigger_joint is not None:
+            # Some leaders' triggers turn the other way, which would read 0 throughout.
+            joints_map = [dict(j) for j in self.leader.mapper._joints]
+            joints_map[self.trigger_joint]["magnitude"] = True
+            self.leader.mapper = JointMapper(joints_map)
+        self.trigger_angle, self.trigger = 0.0, False
         self.index = [names.index(j) for j in joints]
         self.leader.connect()
 
@@ -44,6 +54,9 @@ class StarSource:
         q = self.leader.read()
         if q is None or any(self.leader.misses.values()):
             return None
+        if self.trigger_joint is not None:
+            self.trigger_angle = abs(q[self.trigger_joint])
+            self.trigger = self.trigger_angle > (TRIGGER_LET_GO if self.trigger else TRIGGER_PULL)
         return [q[i] for i in self.index]
 
     def close(self) -> None:
@@ -119,7 +132,8 @@ class Operator:
                     self.leader_misses += 1
                 else:
                     self.target = q
-                    self._send(Command(self.sent + 1, int(sampled * 1e6), self.deadman(), echo, tuple(q)))
+                    self._send(Command(self.sent + 1, int(sampled * 1e6), self.deadman(), echo, tuple(q),
+                                       getattr(self.source, "trigger", False)))
                 if report and time.monotonic() >= next_report:
                     next_report += 1.0
                     report(self.summary())

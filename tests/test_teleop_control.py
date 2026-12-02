@@ -205,3 +205,31 @@ def test_a_free_joint_has_no_speed_cap_and_may_stay_short_of_its_target():
     b.blocked = True
     b.run(2.0, [0.0, -2.0])
     assert b.f.phase == "following"
+
+
+def test_the_tool_works_only_while_following_and_after_a_seen_release():
+    b = Bench()
+
+    def send(trigger, deadman=True):
+        b.seq += 1
+        b.f.receive(Command(b.seq, 0, deadman, 1, (0.0, 0.0), trigger), b.now, 0.05)
+        b.tick()
+
+    send(True, deadman=False)
+    for _ in range(50):
+        send(True)
+    assert b.f.phase == "following" and not b.f.tool_pressed
+    send(False)
+    assert not b.f.tool_pressed
+    send(True)
+    assert b.f.tool_pressed
+    b.run(0.4)
+    assert b.f.phase == "held" and not b.f.tool_pressed
+    for _ in range(10):
+        send(True)
+    assert b.f.phase == "following" and not b.f.tool_pressed
+    send(False)
+    send(True)
+    assert b.f.tool_pressed
+    send(True, deadman=False)
+    assert not b.f.tool_pressed

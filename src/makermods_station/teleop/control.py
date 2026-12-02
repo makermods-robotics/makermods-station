@@ -8,6 +8,7 @@ No I/O and no clock of its own, so every rule is tested with made-up times.
   within ``resume_window`` of the arm. Otherwise the operator must release the deadman and press it again.
 - A new press always starts with a slow sync to the leader.
 - A fault stays until a new session.
+- The tool (``tool_pressed``) works only while following, and only after the trigger was seen released since then.
 """
 
 from __future__ import annotations
@@ -69,6 +70,8 @@ class Follower:
         self._press_pending = False
         self._resumable = False
         self._hold_pending = False
+        self._trigger = False
+        self._trigger_ready = False
         self._accepted_at = -math.inf
         self._last_tick: Optional[float] = None
         self._error_since: Optional[float] = None
@@ -95,9 +98,16 @@ class Follower:
         elif not self._deadman and not self._needs_release:
             self._press_pending = True
         self._deadman = c.deadman
+        self._trigger = c.trigger
+        if self.phase == "following" and not c.trigger:
+            self._trigger_ready = True
         self._accepted_at = received
         self.accepted += 1
         return True
+
+    @property
+    def tool_pressed(self) -> bool:
+        return self.phase == "following" and self._trigger and self._trigger_ready
 
     def _expire(self, now: float) -> None:
         """Judge the silence before the packet that ends it, or a late tick would never notice the gap."""
@@ -116,6 +126,7 @@ class Follower:
         self._hold_pending = True
         self._shaper = None
         self._error_since = None
+        self._trigger = self._trigger_ready = False
 
     def fault(self, reason: str) -> None:
         if self.phase != "fault":

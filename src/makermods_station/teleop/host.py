@@ -28,6 +28,7 @@ from metal_arm.arm import ArmState
 from metal_arm.teleop import SpeedCap
 
 from .control import Follower, Limits
+from .pruner import Pruner
 from .wire import MAX_DATAGRAM, Channel, State, saturate_ms
 
 log = logging.getLogger("makermods_station.teleop.host")
@@ -96,9 +97,10 @@ class CsvLog(threading.Thread):
 
 
 class Host:
-    def __init__(self, arm, bind: str, port: int, limits: Limits, allow_motion: bool, log_path: Optional[Path] = None, lead: bool = False,
+    def __init__(self, arm, bind: str, port: int, limits: Limits, allow_motion: bool, log_path: Optional[Path] = None, lead: bool = False, pruner: Optional[Pruner] = None,
                  clock: Callable[[], float] = time.monotonic):
         self.arm, self.limits, self.allow_motion, self.clock = arm, limits, allow_motion, clock
+        self.pruner = pruner
         self.joints = list(arm.joint_names)
         self.lead_s = damping_lead(arm.config.joints) if lead else None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -214,7 +216,8 @@ class Host:
         return {"state": self.arm.state.value, "torque": "on" if self.torque_on else "off", "fault": self.arm.fault_reason,
                 "message": self.unparked, "allow_motion": self.allow_motion, "loop_hz": round(self.loop_hz, 1),
                 "tick_gap_max_ms": round(self.tick_gap_ms, 1), "uptime_s": round(self.clock() - self.started, 1),
-                "robot": {"joints": self.joints}, "teleop": teleop}
+                "robot": {"joints": self.joints}, "teleop": teleop,
+                "pruner": self.pruner.status() if self.pruner else None}
 
     def joint_state(self) -> dict:
         finite = lambda xs: [x if math.isfinite(x) else None for x in xs]   # noqa: E731
@@ -254,10 +257,15 @@ class Host:
         if self.still_pose is None or not all(abs(a - b) <= HANDLED_MOVE for a, b in zip(q, self.still_pose)):
             self.still_pose, self.still_since = q, self.clock()
 
+    def _tool(self, pressed: bool) -> None:
+        if self.pruner is not None:
+            self.pruner.set(pressed)
+
     def _control(self) -> None:
         arm = self.arm
         with self.lock:
             if not self.torque_on or self.parking or self.session is None:
+                self._tool(False)
                 return
             f = self.session.follower
             if arm.state is ArmState.FAULT:
@@ -266,6 +274,7 @@ class Host:
             if hot:
                 f.fault(f"{', '.join(hot)} above {MAX_TEMP_C:.0f} C")
             action = f.tick(self.clock(), arm.get_joint_positions())
+            self._tool(f.tool_pressed)
             if action.hold:
                 arm.hold_current_position()
                 log.info("hold: %s", f.reason)
@@ -323,6 +332,8 @@ class Host:
     def close(self) -> None:
         self.done.set()
         self.sock.close()
+        if self.pruner is not None:
+            self.pruner.close()
         if self.log:
             self.log.close()
 
@@ -411,6 +422,7 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-motion", action="store_true", help="let an operator turn torque on")
     ap.add_argument("--max-velocity", type=float, default=Limits.max_velocity, help="rad/s")
     ap.add_argument("--max-acceleration", type=float, default=Limits.max_acceleration, help="rad/s^2")
+    ap.add_argument("--pruner", metavar="SERIAL_PORT", help="pruner Arduino that the leader's trigger presses")
     ap.add_argument("--damping-lead", action="store_true", help="command ahead of the target to cancel motor damping lag")
     ap.add_argument("--hold-after", type=float, default=Limits.hold_after_s, help="s without a command before holding")
     ap.add_argument("--log", type=Path, help="CSV of every tick with torque on")
@@ -422,7 +434,8 @@ def main(argv=None) -> int:
     limits = Limits(max_velocity=a.max_velocity, max_acceleration=a.max_acceleration, hold_after_s=a.hold_after)
     arm = _arm(a)
     arm.connect()
-    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log, a.damping_lead)
+    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log, a.damping_lead,
+                Pruner(a.pruner) if a.pruner else None)
     server = make_http(host, a.bind, a.port, token)
     threading.Thread(target=server.serve_forever, daemon=True, name="teleop-http").start()
 

@@ -7,6 +7,7 @@ that started it goes quiet, when a leader fails, or when any arm stops following
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -43,6 +44,14 @@ class WatchedSource:
             self.failed(str(e))
             raise
 
+    @property
+    def trigger(self) -> bool:
+        return getattr(self.source, "trigger", False)
+
+    @property
+    def trigger_angle(self) -> Optional[float]:
+        return getattr(self.source, "trigger_angle", None) if getattr(self.source, "trigger_joint", None) is not None else None
+
     def close(self) -> None:
         self.source.close()
 
@@ -62,6 +71,11 @@ class Driver:
     def phase(self) -> Optional[str]:
         op = self.op
         return op.latest.phase if op is not None and op.latest is not None else None
+
+    def tool(self) -> dict:
+        op = self.op
+        angle = op.source.trigger_angle if op is not None else None
+        return {} if angle is None else {"trigger_deg": round(math.degrees(angle)), "trigger": op.source.trigger}
 
     def _failed(self, error: str) -> None:
         self.error = error
@@ -197,7 +211,7 @@ class Cockpit:
 
     def snapshot(self) -> dict:
         return {"available": bool(self.drivers), "engaged": self.engaged, "message": self.message,
-                "busy": self.busy.locked(), "arms": {d.spec.name: {"phase": d.phase, "error": d.error}
+                "busy": self.busy.locked(), "arms": {d.spec.name: {"phase": d.phase, "error": d.error, **d.tool()}
                                                      for d in self.drivers}}
 
     def close(self) -> None:

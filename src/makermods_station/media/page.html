@@ -269,6 +269,11 @@ function renderArm({ name, status, state, age_ms, error }, leader) {
     cell("span", teleop ? `${teleop.phase}${teleop.reason ? ` (${teleop.reason})` : ""}` : "no operator connected"),
     cell("span", `control loop ${num(status?.loop_hz, 0)} Hz`), cell("span", `reading age ${num(age_ms)} ms`)];
   if (leader) items.push(cell("span", leader.error ? `leader: ${leader.error}` : "leader connected"));
+  if (leader?.trigger_deg !== undefined) items.push(cell("span", `trigger ${leader.trigger_deg}° ${leader.trigger ? "PULLED" : "released"}`));
+  if (status?.pruner) {
+    const pruner = cell("b", !status.pruner.connected ? "PRUNER NOT CONNECTED" : status.pruner.pressed ? "PRUNER PRESSED" : "pruner released");
+    pruner.classList.toggle("on", status.pruner.pressed); items.push(pruner);
+  }
   if (status?.fault) items.push(cell("b", `FAULT ${status.fault}`));
   box.querySelector(".armState").replaceChildren(...items);
   if (!state) return;

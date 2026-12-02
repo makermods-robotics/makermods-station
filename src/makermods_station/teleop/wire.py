@@ -12,6 +12,7 @@ MAGIC = b"MMTP"
 VERSION = 1
 COMMAND, STATE = 1, 2
 DEADMAN = 0x01
+TRIGGER = 0x02
 MAC_BYTES = 16
 MAX_DATAGRAM = 1200
 
@@ -29,6 +30,7 @@ class Command:
     deadman: bool
     echo_state_seq: int      # newest state the operator had when it read the leader; 0: none yet
     q: tuple[float, ...]
+    trigger: bool = False    # the leader's trigger is pulled: press the tool on this arm
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,7 @@ class Channel:
 
     def seal_command(self, c: Command) -> bytes:
         payload = _COMMAND.pack(c.echo_state_seq) + struct.pack(f"!{len(c.q)}f", *c.q)
-        return self._seal(COMMAND, DEADMAN if c.deadman else 0, len(c.q), c.seq, c.sent_us, payload)
+        return self._seal(COMMAND, (DEADMAN if c.deadman else 0) | (TRIGGER if c.trigger else 0), len(c.q), c.seq, c.sent_us, payload)
 
     def open_command(self, data: bytes) -> Optional[Command]:
         opened = self._open(COMMAND, data)
@@ -86,7 +88,7 @@ class Channel:
         if len(payload) != _COMMAND.size + 4 * joints:
             return None
         return Command(seq, sent_us, bool(flags & DEADMAN), _COMMAND.unpack_from(payload)[0],
-                       struct.unpack_from(f"!{joints}f", payload, _COMMAND.size))
+                       struct.unpack_from(f"!{joints}f", payload, _COMMAND.size), bool(flags & TRIGGER))
 
     def seal_state(self, s: State) -> bytes:
         n = len(s.q)

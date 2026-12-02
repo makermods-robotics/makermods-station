@@ -278,6 +278,9 @@ mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token \
 - **The dashboard has one button, or Space, to start and stop** all arms together. It also stops by itself when the page
   loses the focus, closes or goes quiet, when a leader fails, or when an arm stops following. An arm without `,star:...`
   is view only. Each arm needs its own `mm-teleop-host` on its own port.
+- **Pruner:** with `mm-teleop-host --pruner <serial port>`, the trigger of a leader whose arm has no gripper presses the
+  pruner (`R1`) and letting go releases it (`R0`). It works only while the arm is following, after the trigger was seen
+  released, and any hold, fault or lost link releases it. If the host is killed while pressed, nothing sends `R0`.
 - **Speed** is capped at 1 rad/s (57°/s) and 3 rad/s² (`--max-velocity`, `--max-acceleration`). The gripper follows at
   the arm's own limit, also during the sync.
 - **`--damping-lead`** commands ahead of the target to cancel the lag from motor damping (off by default).
