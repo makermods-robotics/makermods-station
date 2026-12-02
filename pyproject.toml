@@ -27,7 +27,7 @@ mm-teleop-host = "makermods_station.teleop.host:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-makermods_station = ["web/*"]
+makermods_station = ["web/*", "media/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

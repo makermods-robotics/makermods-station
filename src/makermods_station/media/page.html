@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cameras</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --line: #2c3238; --dim: #98a2ad; --alarm: #ff4d4d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0d0f11; color: #e8ecef; font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; }
+  header { display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: center; padding: 8px 12px;
+           border-bottom: 1px solid var(--line); }
+  input { width: 5em; } input, button { font: inherit; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 8px; padding: 8px; }
+  figure { margin: 0; border: 2px solid var(--line); }
+  .view { position: relative; aspect-ratio: 4 / 3; background: #000; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .name { position: absolute; left: 6px; top: 6px; padding: 1px 6px; background: #000a; }
+  .alarm { position: absolute; inset: 0; display: none; place-items: center; text-align: center;
+           font-size: 26px; font-weight: 700; color: #fff; background: #a00000a6; }
+  .bad { border-color: var(--alarm); } .bad .alarm { display: grid; }
+  dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 14px; margin: 0; padding: 6px 8px; }
+  dl div { display: flex; justify-content: space-between; } dt { color: var(--dim); } dd { margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <strong id="status" role="status">connecting</strong>
+  <span id="link"></span>
+  <label>jitter buffer target <input id="jitter" type="number" min="0" max="1000" step="10"> ms</label>
+  <button id="connect" hidden>Take over</button>
+</header>
+<main id="grid"></main>
+<script>
+"use strict";
+const STALE_MS = 250;
+const byId = id => document.getElementById(id);
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const fragment = new URLSearchParams(location.hash.slice(1));
+if (fragment.get("token")) sessionStorage.setItem("token", fragment.get("token"));
+const token = sessionStorage.getItem("token") || "";
+history.replaceState(null, "", location.pathname);
+byId("jitter").value = fragment.get("jitter") ?? "0";
+
+let connection = null, session = null, attempt = 0, feeds = [], link = {}, server = null;
+let clock = null;
+const clockSamples = [];
+
+async function api(path, body) {
+  const response = await fetch(path, {
+    method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${token}` },
+    body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+  const value = await response.json();
+  if (!response.ok) throw Object.assign(new Error(value.error), { status: response.status });
+  return value;
+}
+
+// The exchange with the smallest round trip bounds the clock offset error to half that round trip.
+async function syncClock() {
+  const sent = performance.now();
+  const { monotonic_ms } = await api("/api/clock");
+  const received = performance.now();
+  clockSamples.push({ rtt: received - sent, offset: monotonic_ms - (sent + received) / 2, at: received });
+  while (received - clockSamples[0].at > 60000) clockSamples.shift();
+  clock = clockSamples.reduce((best, sample) => sample.rtt < best.rtt ? sample : best);
+}
+
+// The sender's RTP timestamps are its monotonic clock at 90 kHz, taken when the camera's first USB packet arrived.
+function captureAge(rtpTimestamp, localTime) {
+  if (!clock || !Number.isFinite(localTime)) return null;
+  const ticks = BigInt(Math.round((localTime + clock.offset) * 90)) - BigInt(rtpTimestamp);
+  return Number(BigInt.asIntN(32, ticks)) / 90;
+}
+
+class Feed {
+  constructor(name) {
+    this.name = name; this.lastFrame = null; this.ages = []; this.stats = {}; this.previous = null; this.staleCount = 0;
+    this.figure = document.createElement("figure");
+    const view = document.createElement("div"); view.className = "view";
+    this.video = Object.assign(document.createElement("video"), { muted: true, autoplay: true, playsInline: true });
+    this.alarm = Object.assign(document.createElement("div"), { className: "alarm" });
+    view.append(this.video, Object.assign(document.createElement("div"), { className: "name", textContent: name }), this.alarm);
+    this.list = document.createElement("dl");
+    this.figure.append(view, this.list);
+    const onFrame = (now, frame) => {
+      this.lastFrame = performance.now();
+      if (frame.rtpTimestamp !== undefined && clock) {
+        this.ages.push({ shown: captureAge(frame.rtpTimestamp, frame.presentationTime),
+                         received: captureAge(frame.rtpTimestamp, frame.receiveTime) });
+        if (this.ages.length > 300) this.ages.shift();
+      }
+      this.video.requestVideoFrameCallback(onFrame);
+    };
+    this.video.requestVideoFrameCallback(onFrame);
+  }
+  attach(transceiver) {
+    this.receiver = transceiver.receiver; this.previous = null; this.ages = [];
+    this.applyJitter();
+    this.video.srcObject = new MediaStream([transceiver.receiver.track]);
+    this.video.play().catch(() => {});
+  }
+  applyJitter() {
+    if (this.receiver && "jitterBufferTarget" in this.receiver) this.receiver.jitterBufferTarget = jitterTarget();
+  }
+  async measure() {
+    if (!this.receiver) return;
+    let inbound = null, pair = null;
+    const report = await this.receiver.getStats();
+    report.forEach(entry => {
+      if (entry.type === "inbound-rtp") inbound = entry;
+      if (entry.type === "transport" && entry.selectedCandidatePairId) pair = report.get(entry.selectedCandidatePairId);
+    });
+    if (pair) link.rtt = pair.currentRoundTripTime * 1000;
+    if (!inbound) return;
+    const before = this.previous || inbound;
+    const seconds = (inbound.timestamp - before.timestamp) / 1000;
+    const delta = key => (inbound[key] || 0) - (before[key] || 0);
+    const per = (key, count) => delta(count) ? 1000 * delta(key) / delta(count) : null;
+    const packets = delta("packetsReceived") + delta("packetsLost");
+    this.previous = inbound;
+    this.stats = {
+      receivedFps: seconds ? delta("framesReceived") / seconds : null,
+      decodedFps: seconds ? delta("framesDecoded") / seconds : null,
+      dropped: inbound.framesDropped, freezes: inbound.freezeCount, frozenMs: 1000 * inbound.totalFreezesDuration,
+      jitterBufferMs: per("jitterBufferDelay", "jitterBufferEmittedCount"), decodeMs: per("totalDecodeTime", "framesDecoded"),
+      jitterMs: 1000 * inbound.jitter, lossPercent: packets > 0 ? 100 * delta("packetsLost") / packets : 0,
+      lost: inbound.packetsLost, nacks: inbound.nackCount, plis: inbound.pliCount,
+      kbps: seconds ? 8 * delta("bytesReceived") / seconds / 1000 : null,
+      shownAgeMs: median(this.ages.map(age => age.shown)), totals: { ...inbound } };
+  }
+  render() {
+    const s = this.stats, camera = server?.cameras.find(entry => entry.name === this.name);
+    const rows = { "captured fps": num(camera?.captured_fps, 1), "received fps": num(s.receivedFps, 1), "decoded fps": num(s.decodedFps, 1),
+      "dropped": num(s.dropped), "freezes": `${num(s.freezes)} / ${num(s.frozenMs)} ms`, "stale events": this.staleCount,
+      "jitter buffer": `${num(s.jitterBufferMs, 1)} ms`, "decode": `${num(s.decodeMs, 1)} ms`, "RTT": `${num(link.rtt, 1)} ms`,
+      "loss": `${num(s.lossPercent, 2)} %`, "lost packets": num(s.lost), "bitrate": `${num(s.kbps)} kbps`,
+      "age when shown": `${num(s.shownAgeMs)} ms` };
+    this.list.replaceChildren(...Object.entries(rows).map(([key, value]) => {
+      const row = document.createElement("div");
+      row.append(Object.assign(document.createElement("dt"), { textContent: key }), Object.assign(document.createElement("dd"), { textContent: value }));
+      return row;
+    }));
+  }
+  checkFreshness() {
+    const silent = this.lastFrame === null ? Infinity : performance.now() - this.lastFrame;
+    const age = this.ages.length ? this.ages[this.ages.length - 1].shown : null;
+    const camera = server?.cameras.find(entry => entry.name === this.name);
+    let text = "";
+    if (silent > STALE_MS) {
+      text = silent === Infinity ? "NO VIDEO" : `STALE ${(silent / 1000).toFixed(1)} s`;
+      if (camera && camera.status !== "live") text += ` (${camera.status})`;
+    } else if (age > STALE_MS) text = `LATE ${age.toFixed(0)} ms`;
+    if (text && !this.alarm.textContent) this.staleCount += 1;
+    if (this.alarm.textContent !== text) this.alarm.textContent = text;
+    this.figure.classList.toggle("bad", Boolean(text));
+  }
+}
+
+// At 0 the sender marks frames to be shown on arrival; above 0 the browser smooths them, which adds delay.
+const jitterTarget = () => Math.min(1000, Math.max(0, Number(byId("jitter").value) || 0));
+const num = (value, digits = 0) => Number.isFinite(value) ? value.toFixed(digits) : "-";
+const median = values => values.length ? values.sort((a, b) => a - b)[values.length >> 1] : null;
+
+async function connect() {
+  const current = ++attempt;
+  byId("connect").hidden = true;
+  for (;;) {
+    connection?.close();
+    try {
+      byId("status").textContent = "connecting";
+      server = await api("/api/state");
+      if (!feeds.length) {
+        feeds = server.cameras.map(camera => new Feed(camera.name));
+        byId("grid").replaceChildren(...feeds.map(feed => feed.figure));
+      }
+      const peer = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+      connection = peer;
+      const transceivers = feeds.map(() => peer.addTransceiver("video", { direction: "recvonly" }));
+      await peer.setLocalDescription(await peer.createOffer());
+      const answer = await api("/api/offer", { sdp: peer.localDescription.sdp, immediate: jitterTarget() === 0 });
+      if (current !== attempt) return peer.close();
+      session = answer.session;
+      await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+      feeds.forEach((feed, index) => feed.attach(transceivers[index]));
+      peer.onconnectionstatechange = () => {
+        if (peer !== connection) return;
+        byId("status").textContent = peer.connectionState;
+        if (peer.connectionState === "failed") recover();
+      };
+      return;
+    } catch (error) {
+      if (current !== attempt) return;
+      byId("status").textContent = error.status === 401 ? "wrong or missing token" : `no connection: ${error.message}`;
+      if (error.status === 401) return;
+      await sleep(1500);
+    }
+  }
+}
+
+// Reconnecting on its own is right after a network fault, but would fight a viewer that took over.
+async function recover() {
+  const failed = connection;
+  while (failed === connection) {
+    try {
+      server = await api("/api/state");
+      if (server.session && server.session.id !== session) return replaced();
+      return connect();
+    } catch { await sleep(1000); }
+  }
+}
+
+function replaced() {
+  attempt += 1;
+  connection?.close(); connection = null;
+  byId("status").textContent = "another viewer took over";
+  byId("connect").hidden = false;
+}
+
+async function every(ms, task) {
+  for (;;) { try { await task(); } catch (error) { console.debug(error); } await sleep(ms); }
+}
+
+byId("connect").onclick = connect;
+byId("jitter").onchange = connect;
+every(2000, syncClock);
+every(1000, async () => {
+  await Promise.all(feeds.map(feed => feed.measure()));
+  feeds.forEach(feed => feed.render());
+  byId("link").textContent = `RTT ${num(link.rtt, 1)} ms   clock ±${num(clock?.rtt / 2, 1)} ms`;
+});
+every(2000, async () => {
+  if (!connection) return;
+  server = await api("/api/state");
+  if (connection?.connectionState === "new" || connection?.connectionState === "connecting") return;
+  if (!server.session) connect();
+  else if (server.session.id !== session) replaced();
+});
+setInterval(() => feeds.forEach(feed => feed.checkFreshness()), 50);
+connect();
+</script>
+</body>
+</html>
