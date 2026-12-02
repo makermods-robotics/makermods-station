@@ -47,8 +47,11 @@ class Action:
 
 
 class Follower:
-    def __init__(self, joint_limits: Sequence[tuple[float, float]], limits: Limits, shaper_factory):
+    def __init__(self, joint_limits: Sequence[tuple[float, float]], limits: Limits, shaper_factory,
+                 lead_s: Optional[Sequence[float]] = None):
+        """``lead_s``: per joint, how far ahead of the shaped target to command, in seconds of its present speed."""
         self.joint_limits = list(joint_limits)
+        self.lead_s = list(lead_s) if lead_s is not None else [0.0] * len(self.joint_limits)
         self.limits = limits
         self._shaper_factory = shaper_factory
         self._shaper = None
@@ -169,4 +172,5 @@ class Follower:
                 return Action(hold=True)
         else:
             self._error_since = None
-        return Action(target=target)
+        return Action(target=[min(hi, max(lo, t + v * lead)) for t, v, lead, (lo, hi)
+                              in zip(target, self._shaper.velocity, self.lead_s, self.joint_limits)])

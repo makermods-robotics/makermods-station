@@ -169,3 +169,27 @@ def test_packets_round_trip_and_reject_tampering():
     assert Channel(b"s" * 16, b"x" * 32).open_command(data) is None
     s = State(1, 2, "held", 7, 123, 50, (0.5, 1.0), (0.0, 0.0), (0.25, 0.0), (20.0, 21.0), (3, 65535))
     assert ch.open_state(ch.seal_state(s)) == s
+
+
+def test_damping_lead_is_proportional_to_speed_ends_at_the_goal_and_respects_limits():
+    f = Follower([(-3.0, 0.5)], L, SpeedCap, lead_s=[0.1])
+    q, now, seq, ahead = [0.0], 10.0, 0, []
+
+    def step(goal, deadman=True):
+        nonlocal now, seq
+        now, seq = now + DT, seq + 1
+        f.receive(Command(seq, 0, deadman, 1, (goal,)), now, 0.05)
+        a = f.tick(now, q)
+        if a.target is not None:
+            ahead.append(a.target[0] - f._shaper.position[0])
+            assert a.target[0] <= 0.5
+            q[0] = f._shaper.position[0]
+
+    for _ in range(5):
+        step(0.0, deadman=False)
+    for _ in range(30):
+        step(0.0)
+    for _ in range(300):
+        step(0.5)
+    assert max(ahead) == pytest.approx(0.1 * L.max_velocity, abs=1e-6)
+    assert ahead[-1] == pytest.approx(0.0, abs=1e-6) and q[0] == pytest.approx(0.5, abs=1e-3)

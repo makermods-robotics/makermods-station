@@ -43,6 +43,12 @@ HANDLED_QUIET_S = 10.0                   # torque stays off this long after some
 SESSION_SILENT_S = 2.0                   # a quieter session than this may be replaced
 
 
+def damping_lead(joints) -> list[float]:
+    """The SDK commands zero velocity, so a moving joint's damping holds it back by kd * speed. Moving the position
+    target ahead by kd / kp * speed cancels that. The gripper's own grip control takes its target as it is."""
+    return [0.0 if j.name == "gripper" or j.kp <= 0 else j.kd / j.kp for j in joints]
+
+
 class Refused(Exception):
     def __init__(self, message: str, status: int = 409):
         super().__init__(message)
@@ -90,10 +96,11 @@ class CsvLog(threading.Thread):
 
 
 class Host:
-    def __init__(self, arm, bind: str, port: int, limits: Limits, allow_motion: bool, log_path: Optional[Path] = None,
+    def __init__(self, arm, bind: str, port: int, limits: Limits, allow_motion: bool, log_path: Optional[Path] = None, lead: bool = False,
                  clock: Callable[[], float] = time.monotonic):
         self.arm, self.limits, self.allow_motion, self.clock = arm, limits, allow_motion, clock
         self.joints = list(arm.joint_names)
+        self.lead_s = damping_lead(arm.config.joints) if lead else None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((bind, port))
         self.sock.settimeout(0.2)
@@ -117,7 +124,7 @@ class Host:
         return self.arm.state in (ArmState.ENABLED, ArmState.FAULT)
 
     def _follower(self) -> Follower:
-        return Follower([(j.lo, j.hi) for j in self.arm.config.joints], self.limits, SpeedCap)
+        return Follower([(j.lo, j.hi) for j in self.arm.config.joints], self.limits, SpeedCap, self.lead_s)
 
     def open_session(self) -> dict:
         with self.lock:
@@ -403,6 +410,7 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-motion", action="store_true", help="let an operator turn torque on")
     ap.add_argument("--max-velocity", type=float, default=Limits.max_velocity, help="rad/s")
     ap.add_argument("--max-acceleration", type=float, default=Limits.max_acceleration, help="rad/s^2")
+    ap.add_argument("--damping-lead", action="store_true", help="command ahead of the target to cancel motor damping lag")
     ap.add_argument("--hold-after", type=float, default=Limits.hold_after_s, help="s without a command before holding")
     ap.add_argument("--log", type=Path, help="CSV of every tick with torque on")
     a = ap.parse_args(argv)
@@ -413,7 +421,7 @@ def main(argv=None) -> int:
     limits = Limits(max_velocity=a.max_velocity, max_acceleration=a.max_acceleration, hold_after_s=a.hold_after)
     arm = _arm(a)
     arm.connect()
-    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log)
+    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log, a.damping_lead)
     server = make_http(host, a.bind, a.port, token)
     threading.Thread(target=server.serve_forever, daemon=True, name="teleop-http").start()
 

@@ -275,6 +275,7 @@ mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token   # v
 - **Torque comes on** only near the folded rest pose, with every joint inside its limits, nobody
   having moved the arm for 10 s, and `confirm_clear`. It goes off only through `park`.
 - **Speed** is capped at 0.6 rad/s and 3 rad/s² (`--max-velocity`, `--max-acceleration`).
+- **`--damping-lead`** commands ahead of the target to cancel the lag from motor damping (off by default).
 - A motor fault, a joint above 70 °C, lost encoders, or an arm that does not follow (0.25 rad for
   0.3 s) holds until a new session.
 - SIGTERM with torque on makes the host hold and stay alive. If it is killed, joints 1-6 keep holding
