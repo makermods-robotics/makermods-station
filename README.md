@@ -250,6 +250,46 @@ point staying above its rest height. The gripper holds.
   `robot.watchdog_ms`; it reports a stalled SDK control loop in `control.stalled` and stops the run.
 - Faults stay until cleared (`mm faults clear`, torque off).
 
+## Remote teleoperation (Metal Arm)
+
+A leader arm on one computer drives a Metal Arm on another over UDP. `mm-teleop-host` runs at the
+site and is the only process on that arm's CAN adapter; it is separate from the worker and API
+above. Both computers need this package and `metal-arm-sdk`.
+
+```bash
+# site: encoders only; add --allow-motion to let the operator turn torque on
+mm-teleop-host --arm arm2 --bind <tailnet address> --token-file token
+
+# operator
+export MM_HOST=<site>:8700 MM_TOKEN=...
+mm teleop test --leader star:/dev/cu.usbserial-110 --seconds 60   # link numbers; never moves the arm
+mm teleop drive --leader star:/dev/cu.usbserial-110               # hold Control+Option to move
+mm teleop park                                                    # back to where torque came on, then torque off
+```
+
+- **The arm moves only while the deadman is held.** Releasing it, or 0.25 s without a command, holds
+  the measured pose. Torque stays on.
+- **After a gap** under 1 s it resumes by itself if the leader is still within 0.15 rad of the arm.
+  Otherwise release the deadman and press it again; the arm then syncs to the leader slowly.
+- **Torque comes on** only near the folded rest pose, with every joint inside its limits, nobody
+  having moved the arm for 10 s, and `confirm_clear`. It goes off only through `park`.
+- **Speed** is capped at 0.6 rad/s and 3 rad/s² (`--max-velocity`, `--max-acceleration`).
+- A motor fault, a joint above 70 °C, lost encoders, or an arm that does not follow (0.25 rad for
+  0.3 s) holds until a new session.
+- SIGTERM with torque on makes the host hold and stay alive. If it is killed, joints 1-6 keep holding
+  their last command and the gripper lets go: run `metal-arm rest --arm NAME`.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/v1/status`, `/v1/state` | host and session state; encoder readings with their age |
+| POST | `/v1/teleop/sessions` | one operator at a time; gives the UDP port, session id and keys |
+| DELETE | `/v1/teleop/sessions/{id}` | end the session; the arm holds |
+| POST | `/v1/teleop/enable` | `{"session", "confirm_clear": true}` |
+| POST | `/v1/stop` | `{"confirm_clear": true}`: return to rest, then torque off |
+
+UDP packets are defined in `teleop/wire.py`: absolute joint targets in, encoder positions,
+velocities, torques, temperatures and reading ages out, both at 100 Hz and both with a keyed MAC.
+
 ## Development
 
 ```bash

@@ -296,6 +296,11 @@ def cmd_runs(c: StationClient, a) -> int:
     return 0
 
 
+def cmd_teleop(c: StationClient, a) -> int:
+    from .teleop.operator import command
+    return command(c, a)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="mm", description="Control a makermods station: status, runs, recordings, cameras.")
     ap.add_argument("--host", help="station host[:port] or URL (default: $MM_HOST, else localhost:8700)")
@@ -353,6 +358,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", help="pull: file (default ID.csv)")
     p.add_argument("--limit", type=int, default=20)
     p.set_defaults(fn=cmd_runs)
+    p = add("teleop", help="drive a remote arm with a leader arm: test the link, drive, park")
+    p.add_argument("action", choices=["test", "drive", "park"])
+    p.add_argument("--leader", help="star:<serial port>")
+    p.add_argument("--seconds", type=float, help="stop after this long (default: until Ctrl-C)")
+    p.set_defaults(fn=cmd_teleop)
     return ap
 
 

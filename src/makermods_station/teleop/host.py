@@ -1,0 +1,444 @@
+"""mm-teleop-host: the site process that owns one arm's CAN adapter.
+
+Streams encoders at up to 100 Hz and follows one authenticated operator. Without --allow-motion it can
+never turn torque on. Torque comes on only near rest and after the operator confirms the area is clear;
+it goes off only through POST /v1/stop, after the arm is verified back where it started.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hmac
+import json
+import logging
+import math
+import queue
+import secrets
+import signal
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable, Optional
+
+from metal_arm.arm import ArmState
+from metal_arm.teleop import SpeedCap
+
+from .control import Follower, Limits
+from .wire import MAX_DATAGRAM, Channel, State, saturate_ms
+
+log = logging.getLogger("makermods_station.teleop.host")
+
+RATE_HZ = 100.0
+ENABLE_SPEED = 0.3                       # rad/s
+REST_JOINTS = ("shoulder_lift", "elbow_flex")
+REST_TOLERANCE = math.radians(5.0)
+LIMIT_TOLERANCE = math.radians(2.5)      # the folded elbow reads a little past its limit
+MAX_TEMP_C = 70.0
+HANDLED_MOVE = math.radians(0.5)
+HANDLED_QUIET_S = 10.0                   # torque stays off this long after someone moved the arm by hand
+SESSION_SILENT_S = 2.0                   # a quieter session than this may be replaced
+
+
+class Refused(Exception):
+    def __init__(self, message: str, status: int = 409):
+        super().__init__(message)
+        self.status = status
+
+
+class Session:
+    def __init__(self, follower: Follower):
+        self.id, self.secret = secrets.token_bytes(16), secrets.token_bytes(32)
+        self.channel = Channel(self.id, self.secret)
+        self.follower = follower
+        self.peer = None
+        self.last_heard = time.monotonic()
+        self.last_command = None         # (seq, sent_us, received)
+        self.state_seq = 0
+        self.state_times: dict[int, float] = {}
+
+
+class CsvLog(threading.Thread):
+    """Rows go through a queue, so a slow disk never delays a control tick."""
+
+    def __init__(self, path: Path, joints: list[str]):
+        super().__init__(daemon=True, name="teleop-log")
+        self.path, self.joints = path, joints
+        self.rows: queue.Queue = queue.Queue(maxsize=6000)
+        self.dropped = 0
+        self.start()
+
+    def put(self, row) -> None:
+        try:
+            self.rows.put_nowait(row)
+        except queue.Full:
+            self.dropped += 1
+
+    def close(self) -> None:
+        self.rows.put(None)
+        self.join(5.0)
+
+    def run(self) -> None:
+        with open(self.path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["t_s", "phase"] + [f"{j}_{k}" for j in self.joints for k in ("cmd", "pos", "torque", "temp_c")])
+            while (row := self.rows.get()) is not None:
+                w.writerow(row)
+
+
+class Host:
+    def __init__(self, arm, bind: str, port: int, limits: Limits, allow_motion: bool, log_path: Optional[Path] = None,
+                 clock: Callable[[], float] = time.monotonic):
+        self.arm, self.limits, self.allow_motion, self.clock = arm, limits, allow_motion, clock
+        self.joints = list(arm.joint_names)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((bind, port))
+        self.sock.settimeout(0.2)
+        self.udp_port = self.sock.getsockname()[1]
+        self.lock = threading.Lock()         # session and follower
+        self.lifecycle = threading.Lock()    # torque-off reads, enable and stop exclude each other
+        self.session: Optional[Session] = None
+        self.parking = False
+        self.unparked: Optional[str] = None
+        self.done = threading.Event()
+        self.still_pose: Optional[list[float]] = None
+        self.still_since = self.clock()
+        self.tick_gap_ms = 0.0
+        self.loop_hz = 0.0
+        self.started = self.clock()
+        self.log = CsvLog(log_path, self.joints) if log_path else None
+
+    # ── requests ──
+    @property
+    def torque_on(self) -> bool:
+        return self.arm.state in (ArmState.ENABLED, ArmState.FAULT)
+
+    def _follower(self) -> Follower:
+        return Follower([(j.lo, j.hi) for j in self.arm.config.joints], self.limits, SpeedCap)
+
+    def open_session(self) -> dict:
+        with self.lock:
+            old = self.session
+            if old is not None and self.clock() - old.last_heard < SESSION_SILENT_S:
+                raise Refused("another operator's session is active")
+            if self.torque_on and not self.parking:
+                self.arm.hold_current_position()
+            self.session = s = Session(self._follower())
+        log.info("session opened")
+        return {"session": s.id.hex(), "secret": s.secret.hex(), "udp_port": self.udp_port, "joints": self.joints,
+                "limits": [[j.lo, j.hi] for j in self.arm.config.joints], "allow_motion": self.allow_motion,
+                "torque": "on" if self.torque_on else "off", "rate_hz": RATE_HZ}
+
+    def close_session(self, session_id: str) -> dict:
+        with self.lock:
+            if self.session is None or self.session.id.hex() != session_id:
+                raise Refused("no such session", 404)
+            self.session = None
+            if self.torque_on and not self.parking:
+                self.arm.hold_current_position()
+        return {"torque": "on" if self.torque_on else "off"}
+
+    def enable(self, session_id: str, confirm_clear: bool) -> dict:
+        if not self.allow_motion:
+            raise Refused("this host was started without --allow-motion")
+        if not confirm_clear:
+            raise Refused("confirm_clear is required: confirm that nobody is near the arm", 422)
+        with self.lifecycle:
+            with self.lock:
+                if self.session is None or self.session.id.hex() != session_id:
+                    raise Refused("no such session", 404)
+            if self.arm.state is not ArmState.CONNECTED:
+                raise Refused(f"the arm is {self.arm.state.value}, not connected with torque off")
+            if not all(self.arm.refresh()):
+                raise Refused("not every motor answered")
+            quiet = self.clock() - self.still_since
+            if quiet < HANDLED_QUIET_S:
+                raise Refused(f"the arm was moved by hand {quiet:.0f} s ago")
+            for j, q in zip(self.arm.config.joints, self.arm.get_joint_positions()):
+                if not j.lo - LIMIT_TOLERANCE <= q <= j.hi + LIMIT_TOLERANCE:
+                    raise Refused(f"{j.name} is at {math.degrees(q):.1f} deg, outside its limits: move it by hand first")
+                if j.name in REST_JOINTS and abs(q) > REST_TOLERANCE:
+                    raise Refused(f"{j.name} is at {math.degrees(q):.1f} deg: fold the arm to rest first")
+            self.arm.enable(speed=ENABLE_SPEED)
+            with self.lock:
+                if self.session is not None:
+                    fresh = self._follower()
+                    fresh.last_seq = self.session.follower.last_seq
+                    self.session.follower = fresh
+        log.warning("torque ON")
+        return {"torque": "on"}
+
+    def stop(self, confirm_clear: bool) -> dict:
+        """Return to the pose torque came on at, verify it, then torque off."""
+        if not self.torque_on:
+            return {"torque": "off"}
+        if not confirm_clear:
+            raise Refused("confirm_clear is required: the arm moves back to rest", 422)
+        with self.lifecycle:
+            with self.lock:
+                self.parking = True
+                self.arm.hold_current_position()
+            try:
+                released = self.arm.stop()
+            finally:
+                with self.lock:
+                    self.parking = False
+                    self.still_pose = None
+                    if self.session is not None:
+                        self.session.follower.fault("the arm was parked: open a new session")
+        if not released:
+            self.unparked = "the arm could not be verified at rest and is still holding"
+            raise Refused(self.unparked)
+        self.unparked = None
+        log.warning("at rest, torque off")
+        return {"torque": "off"}
+
+    def status(self) -> dict:
+        with self.lock:
+            s = self.session
+            teleop = None if s is None else {
+                "phase": s.follower.phase if self.torque_on else "disarmed", "reason": s.follower.reason,
+                "accepted": s.follower.accepted, "refused": dict(s.follower.refused),
+                "silent_s": round(self.clock() - s.last_heard, 3), "last_seq": s.follower.last_seq}
+        return {"state": self.arm.state.value, "torque": "on" if self.torque_on else "off", "fault": self.arm.fault_reason,
+                "message": self.unparked, "allow_motion": self.allow_motion, "loop_hz": round(self.loop_hz, 1),
+                "tick_gap_max_ms": round(self.tick_gap_ms, 1), "uptime_s": round(self.clock() - self.started, 1),
+                "robot": {"joints": self.joints}, "teleop": teleop}
+
+    def joint_state(self) -> dict:
+        finite = lambda xs: [x if math.isfinite(x) else None for x in xs]   # noqa: E731
+        a = self.arm
+        return {"t": time.time(), "joints": self.joints, "q": finite(a.get_joint_positions()),
+                "dq": finite(a.get_joint_velocities()), "tau": finite(a.get_joint_torques()),
+                "temp": finite(a.get_temperatures()), "feedback_age_s": finite([m.feedback_age for m in a.motors])}
+
+    # ── the UDP and control threads ──
+    def receive(self) -> None:
+        while not self.done.is_set():
+            try:
+                data, peer = self.sock.recvfrom(MAX_DATAGRAM + 1)
+            except TimeoutError:
+                continue
+            except OSError:
+                if self.done.is_set():
+                    return
+                continue
+            now = self.clock()
+            with self.lock:
+                s = self.session
+                c = s.channel.open_command(data) if s is not None else None
+                if c is None:
+                    continue
+                if c.seq > s.follower.last_seq:
+                    s.peer, s.last_heard = peer, now
+                sent = s.state_times.get(c.echo_state_seq)
+                if s.follower.receive(c, now, None if sent is None else now - sent):
+                    s.last_command = (c.seq, c.sent_us, now)
+
+    def _read_idle(self) -> None:
+        # Arm.refresh() waits for each motor in turn (57 ms for seven); every reply also carries the status.
+        for m in self.arm.motors:
+            m.poll_status()
+        q = self.arm.get_joint_positions()
+        if self.still_pose is None or not all(abs(a - b) <= HANDLED_MOVE for a, b in zip(q, self.still_pose)):
+            self.still_pose, self.still_since = q, self.clock()
+
+    def _control(self) -> None:
+        arm = self.arm
+        with self.lock:
+            if not self.torque_on or self.parking or self.session is None:
+                return
+            f = self.session.follower
+            if arm.state is ArmState.FAULT:
+                f.fault(arm.fault_reason or "arm fault")
+            hot = [j for j, t in zip(self.joints, arm.get_temperatures()) if t > MAX_TEMP_C]
+            if hot:
+                f.fault(f"{', '.join(hot)} above {MAX_TEMP_C:.0f} C")
+            action = f.tick(self.clock(), arm.get_joint_positions())
+            if action.hold:
+                arm.hold_current_position()
+                log.info("hold: %s", f.reason)
+            elif action.target is not None:
+                arm.set_joint_targets(action.target)
+
+    def _publish(self) -> None:
+        arm = self.arm
+        q, tau, temp = arm.get_joint_positions(), arm.get_joint_torques(), arm.get_temperatures()
+        with self.lock:
+            s = self.session
+            phase = "disarmed" if not self.torque_on or s is None else s.follower.phase
+            if s is not None and s.peer is not None:
+                now = self.clock()
+                s.state_seq += 1
+                s.state_times[s.state_seq] = now
+                s.state_times.pop(s.state_seq - 512, None)
+                seq, sent_us, received = s.last_command or (0, 0, now)
+                packet = s.channel.seal_state(State(
+                    s.state_seq, int(now * 1e6), phase, seq, sent_us, min(2**32 - 1, int((now - received) * 1e6)),
+                    tuple(q), tuple(arm.get_joint_velocities()), tuple(tau), tuple(temp),
+                    saturate_ms([m.feedback_age for m in arm.motors])))
+                try:
+                    self.sock.sendto(packet, s.peer)
+                except OSError as e:
+                    log.debug("state send failed: %s", e)
+        if self.log and self.torque_on:
+            cmd = arm.get_commanded_positions()
+            row = [f"{self.clock() - self.started:.4f}", phase]
+            for i in range(len(q)):
+                row += [f"{cmd[i]:.5f}", f"{q[i]:.5f}", f"{tau[i]:.4f}", f"{temp[i]:.1f}"]
+            self.log.put(row)
+
+    def run(self) -> None:
+        threading.Thread(target=self.receive, daemon=True, name="teleop-udp").start()
+        period, last = 1.0 / RATE_HZ, self.clock()
+        window, ticks = last, 0
+        while not self.done.is_set():
+            begin = self.clock()
+            if not self.torque_on and self.lifecycle.acquire(blocking=False):
+                try:
+                    if self.arm.state is ArmState.CONNECTED:
+                        self._read_idle()
+                finally:
+                    self.lifecycle.release()
+            self._control()
+            self._publish()
+            now = self.clock()
+            self.tick_gap_ms = max(self.tick_gap_ms, (begin - last) * 1e3)
+            last, ticks = begin, ticks + 1
+            if now - window >= 1.0:
+                self.loop_hz, window, ticks = ticks / (now - window), now, 0
+            time.sleep(max(0.0, period - (now - begin)))
+
+    def close(self) -> None:
+        self.done.set()
+        self.sock.close()
+        if self.log:
+            self.log.close()
+
+
+def make_http(host: Host, bind: str, port: int, token: str) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_message(self, *args):
+            pass
+
+        def _reply(self, status: int, body: dict) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _handle(self, method: str) -> None:
+            if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
+                return self._reply(401, {"detail": "missing or wrong token"})
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if size > 4096:
+                    raise Refused("body too large", 413)
+                body = json.loads(self.rfile.read(size) or b"{}")
+                if not isinstance(body, dict):
+                    raise Refused("the body must be a JSON object", 422)
+                self._reply(200, self._route(method, body))
+            except Refused as e:
+                self._reply(e.status, {"detail": str(e)})
+            except ValueError as e:
+                self._reply(422, {"detail": str(e)})
+            except Exception as e:
+                log.exception("%s %s failed", method, self.path)
+                self._reply(500, {"detail": f"{type(e).__name__}: {e}"})
+
+        def _route(self, method: str, body: dict) -> dict:
+            clear = body.get("confirm_clear") is True
+            sessions = "/v1/teleop/sessions"
+            if (method, self.path) == ("GET", "/v1/status"):
+                return host.status()
+            if (method, self.path) == ("GET", "/v1/state"):
+                return host.joint_state()
+            if (method, self.path) == ("POST", sessions):
+                return host.open_session()
+            if method == "DELETE" and self.path.startswith(sessions + "/"):
+                return host.close_session(self.path[len(sessions) + 1:])
+            if (method, self.path) == ("POST", "/v1/teleop/enable"):
+                return host.enable(str(body.get("session")), clear)
+            if (method, self.path) == ("POST", "/v1/stop"):
+                return host.stop(clear)
+            raise Refused("not found", 404)
+
+        def do_GET(self):
+            self._handle("GET")
+
+        def do_POST(self):
+            self._handle("POST")
+
+        def do_DELETE(self):
+            self._handle("DELETE")
+
+    server = ThreadingHTTPServer((bind, port), Handler)
+    server.daemon_threads = True
+    return server
+
+
+def _arm(a):
+    if a.sim:
+        from metal_arm.testing import simulated_arm
+        return simulated_arm()[0]
+    from metal_arm.rig import Rig
+    return Rig.load().arm(a.arm)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="mm-teleop-host", description=__doc__)
+    which = ap.add_mutually_exclusive_group(required=True)
+    which.add_argument("--arm", help="arm name in the SDK rig file")
+    which.add_argument("--sim", action="store_true", help="simulated motors")
+    ap.add_argument("--bind", default="127.0.0.1", help="address for HTTP and UDP, such as the tailnet address")
+    ap.add_argument("--port", type=int, default=8700, help="TCP and UDP port (default 8700)")
+    ap.add_argument("--token-file", type=Path, required=True)
+    ap.add_argument("--allow-motion", action="store_true", help="let an operator turn torque on")
+    ap.add_argument("--max-velocity", type=float, default=Limits.max_velocity, help="rad/s")
+    ap.add_argument("--max-acceleration", type=float, default=Limits.max_acceleration, help="rad/s^2")
+    ap.add_argument("--hold-after", type=float, default=Limits.hold_after_s, help="s without a command before holding")
+    ap.add_argument("--log", type=Path, help="CSV of every tick with torque on")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    token = a.token_file.read_text().strip()
+    if len(token) < 24:
+        ap.error("the token must have at least 24 characters")
+    limits = Limits(max_velocity=a.max_velocity, max_acceleration=a.max_acceleration, hold_after_s=a.hold_after)
+    arm = _arm(a)
+    arm.connect()
+    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log)
+    server = make_http(host, a.bind, a.port, token)
+    threading.Thread(target=server.serve_forever, daemon=True, name="teleop-http").start()
+
+    def on_signal(signum, _frame):
+        # Exiting with torque on would leave nothing able to stop or park the arm.
+        if host.torque_on:
+            session = host.session
+            if session is not None:
+                session.follower.fault("the host was told to exit")
+            log.error("torque is ON: holding and staying alive. Park the arm with `mm teleop park` first")
+        else:
+            host.done.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    log.info("%s on %s:%d, motion %s", a.arm or "simulated arm", a.bind, a.port, "ALLOWED" if a.allow_motion else "off")
+    try:
+        host.run()
+    finally:
+        if not host.torque_on:
+            server.shutdown()
+            host.close()
+            arm.disconnect()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

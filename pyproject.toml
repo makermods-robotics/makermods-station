@@ -13,6 +13,7 @@ dependencies = ["websockets>=13", "pyyaml"]   # enough for the mm CLI and Statio
 [project.optional-dependencies]
 # The daemon; maker-arm comes from a checkout of maker-arm-sdk (pip install -e ../maker-arm-sdk).
 daemon = ["maker-arm", "fastapi>=0.110", "uvicorn>=0.29"]
+teleop = ["metal-arm"]   # from a checkout of metal-arm-sdk (pip install -e ../metal-arm-sdk)
 dev = ["pytest", "httpx"]
 
 [project.scripts]
@@ -20,6 +21,7 @@ mm = "makermods_station.cli:main"
 mm-worker = "makermods_station.worker:main"
 mm-api = "makermods_station.api:main"
 mm-daemon = "makermods_station.daemon:main"
+mm-teleop-host = "makermods_station.teleop.host:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
