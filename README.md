@@ -265,18 +265,23 @@ export MM_HOST=<site>:8700 MM_TOKEN=...
 mm teleop test --leader star:/dev/cu.usbserial-110 --seconds 60   # link numbers; never moves the arm
 mm teleop drive --leader star:/dev/cu.usbserial-110               # hold Control+Option to move
 mm teleop park                                                    # back to where torque came on, then torque off
-mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token   # view only, at http://127.0.0.1:8720/
+mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token \
+  --arm left=<site>:8700,star:/dev/cu.usbserial-110 --arm right=<site>:8701,star:/dev/cu.usbserial-120   # at http://127.0.0.1:8720/
 ```
 
-- **The arm moves only while the deadman is held.** Releasing it, or 0.25 s without a command, holds
+- **`drive` moves the arm only while the deadman is held.** Releasing it, or 0.25 s without a command, holds
   the measured pose. Torque stays on.
 - **After a gap** under 1 s it resumes by itself if the leader is still within 0.15 rad of the arm.
   Otherwise release the deadman and press it again; the arm then syncs to the leader slowly.
 - **Torque comes on** only near the folded rest pose, with every joint inside its limits, nobody
   having moved the arm for 10 s, and `confirm_clear`. It goes off only through `park`.
-- **Speed** is capped at 0.6 rad/s and 3 rad/s² (`--max-velocity`, `--max-acceleration`).
+- **The dashboard has one button, or Space, to start and stop** all arms together. It also stops by itself when the page
+  loses the focus, closes or goes quiet, when a leader fails, or when an arm stops following. An arm without `,star:...`
+  is view only. Each arm needs its own `mm-teleop-host` on its own port.
+- **Speed** is capped at 1 rad/s (57°/s) and 3 rad/s² (`--max-velocity`, `--max-acceleration`). The gripper follows at
+  the arm's own limit, also during the sync.
 - **`--damping-lead`** commands ahead of the target to cancel the lag from motor damping (off by default).
-- A motor fault, a joint above 70 °C, lost encoders, or an arm that does not follow (0.25 rad for
+- A motor fault, a joint above 70 °C, lost encoders, or an arm that does not follow (0.35 rad for
   0.3 s) holds until a new session.
 - SIGTERM with torque on makes the host hold and stay alive. If it is killed, joints 1-6 keep holding
   their last command and the gripper lets go: run `metal-arm rest --arm NAME`.

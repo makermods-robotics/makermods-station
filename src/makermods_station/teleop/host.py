@@ -124,7 +124,8 @@ class Host:
         return self.arm.state in (ArmState.ENABLED, ArmState.FAULT)
 
     def _follower(self) -> Follower:
-        return Follower([(j.lo, j.hi) for j in self.arm.config.joints], self.limits, SpeedCap, self.lead_s)
+        return Follower([(j.lo, j.hi) for j in self.arm.config.joints], self.limits, SpeedCap, self.lead_s,
+                        [j.name == "gripper" for j in self.arm.config.joints])
 
     def open_session(self) -> dict:
         with self.lock:

@@ -365,6 +365,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=["test", "drive", "park", "dashboard"])
     p.add_argument("--leader", help="star:<serial port>")
     p.add_argument("--seconds", type=float, help="stop after this long (default: until Ctrl-C)")
+    p.add_argument("--arm", action="append", metavar="NAME=HOST[:PORT][,star:SERIAL_PORT]",
+                   help="dashboard: one arm and the leader that drives it; repeat for a second arm")
     p.add_argument("--cameras", help="dashboard: the camera sender's URL")
     p.add_argument("--camera-token-file", help="dashboard: file with the camera sender's token")
     p.add_argument("--port", type=int, default=8720, help="dashboard: local port (default 8720)")

@@ -8,7 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from makermods_station.client import StationError
-from makermods_station.teleop.dashboard import make_dashboard
+from makermods_station.teleop.cockpit import ArmSpec
+from makermods_station.teleop.dashboard import arm_spec, make_dashboard
 
 
 class FakeSite:
@@ -39,7 +40,7 @@ def dashboard():
 
     cameras = ThreadingHTTPServer(("127.0.0.1", 0), Cameras)
     site = FakeSite()
-    server = make_dashboard(site, f"http://127.0.0.1:{cameras.server_port}", "camera-secret", 0)
+    server = make_dashboard([ArmSpec("left", site, None)], f"http://127.0.0.1:{cameras.server_port}", "camera-secret", 0)
     for s in (cameras, server):
         threading.Thread(target=s.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}", seen, site
@@ -78,9 +79,22 @@ def test_other_sites_and_unknown_paths_are_refused(dashboard):
 def test_arm_readings_show_their_age_when_the_site_goes_away(dashboard):
     url, _, site = dashboard
     time.sleep(0.3)
-    fresh = json.loads(get(url + "/arm", Authorization="x"))
+    fresh = json.loads(get(url + "/arm", Authorization="x"))["arms"][0]
     assert fresh["state"]["q"] == [0.5] and fresh["age_ms"] < 300
     site.down = True
     time.sleep(0.6)
-    old = json.loads(get(url + "/arm", Authorization="x"))
+    old = json.loads(get(url + "/arm", Authorization="x"))["arms"][0]
     assert old["age_ms"] > 400 and old["error"] == "gone"
+
+
+def test_without_a_leader_the_page_has_no_controls(dashboard):
+    url, _, _ = dashboard
+    assert json.loads(get(url + "/arm", Authorization="x"))["control"]["available"] is False
+
+
+def test_arm_arguments():
+    assert arm_spec("left=h:8700,star:/dev/x", "t").source is not None
+    assert arm_spec("left=h", "t").source is None
+    for bad in ("left", "=h", "left=h,foo:/dev/x", "left=h,star:"):
+        with pytest.raises(ValueError):
+            arm_spec(bad, "t")

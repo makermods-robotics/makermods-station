@@ -1,0 +1,136 @@
+import time
+
+import pytest
+
+pytest.importorskip("metal_arm")
+from metal_arm.arm import ArmState
+
+from makermods_station.teleop import cockpit as cockpit_mod
+from makermods_station.teleop.cockpit import ArmSpec, Cockpit
+from test_teleop_host import Site, short_quiet_time, until  # noqa: F401
+
+
+class Leader:
+    def __init__(self, joints):
+        self.q, self.broken = [0.0] * len(joints), False
+
+    def read(self):
+        if self.broken:
+            raise RuntimeError("leader unplugged")
+        return list(self.q)
+
+    def close(self):
+        pass
+
+
+class Rig:
+    def __init__(self):
+        self.sites, self.leaders = [Site(), Site()], {}
+        self.cockpit = Cockpit([ArmSpec(n, s.client, self.opener(n)) for n, s in zip(("left", "right"), self.sites)])
+        self.number = 0
+        assert until(lambda: all(d.phase == "disarmed" for d in self.cockpit.drivers))
+        time.sleep(0.3)
+
+    def opener(self, name):
+        def open_leader(joints):
+            self.leaders[name] = Leader(joints)
+            return self.leaders[name]
+        return open_leader
+
+    def phases(self):
+        return [d.phase for d in self.cockpit.drivers]
+
+    def start(self):
+        self.number += 1
+        self.cockpit.start("page", self.number)
+
+    def follow(self, seconds=3.0):
+        """Keep the page alive until both arms follow."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and self.phases() != ["following"] * 2:
+            self.cockpit.seen("page")
+            time.sleep(0.02)
+        assert self.phases() == ["following"] * 2
+
+    def close(self):
+        self.cockpit.close()
+        for s in self.sites:
+            s.close()
+
+
+@pytest.fixture
+def rig():
+    r = Rig()
+    yield r
+    r.close()
+
+
+@pytest.fixture
+def ready(rig):
+    rig.cockpit.torque_on(True)
+    assert until(lambda: rig.phases() == ["held"] * 2)
+    time.sleep(0.2)
+    return rig
+
+
+def test_nothing_starts_with_torque_off_or_without_confirmation(rig):
+    rig.start()
+    assert not rig.cockpit.engaged and "torque" in rig.cockpit.message
+    rig.cockpit.torque_on(False)
+    assert "confirm_clear" in rig.cockpit.message
+    assert all(s.arm.state is ArmState.CONNECTED for s in rig.sites)
+
+
+def test_one_press_drives_both_arms_and_one_press_holds_both(ready):
+    ready.start()
+    ready.follow()
+    ready.cockpit.stop("stopped", "page", 99)
+    assert until(lambda: ready.phases() == ["held"] * 2, 1.0)
+    assert all(s.arm.state is ArmState.ENABLED for s in ready.sites)
+
+
+def test_a_start_that_arrives_after_its_stop_is_ignored(ready):
+    ready.cockpit.stop("stopped", "page", 8)
+    ready.cockpit.start("page", 7)
+    assert not ready.cockpit.engaged
+
+
+def test_control_stops_when_the_page_goes_quiet_and_other_pages_do_not_count(ready):
+    ready.start()
+    ready.follow()
+    end = time.monotonic() + cockpit_mod.PAGE_SILENT_S + 1.0
+    while time.monotonic() < end:
+        ready.cockpit.seen("another page")
+        time.sleep(0.02)
+    assert not ready.cockpit.engaged and "quiet" in ready.cockpit.message
+    assert ready.phases() == ["held"] * 2
+
+
+def test_one_leader_failing_holds_both_arms(ready):
+    ready.start()
+    ready.follow()
+    ready.leaders["left"].broken = True
+    assert until(lambda: not ready.cockpit.engaged, 1.0)
+    assert "unplugged" in ready.cockpit.message
+    assert until(lambda: all(s.host.status()["teleop"] is None or s.host.status()["teleop"]["phase"] == "held"
+                             for s in ready.sites), 2.0)
+
+
+def test_one_arm_faulting_holds_both_and_needs_a_new_press(ready):
+    ready.start()
+    ready.follow()
+    ready.sites[1].host.session.follower.fault("test")
+    assert until(lambda: not ready.cockpit.engaged, 0.5)
+    assert until(lambda: ready.phases() == ["held", "fault"], 1.0)
+    ready.start()
+    assert not ready.cockpit.engaged
+    assert until(lambda: ready.phases() == ["held"] * 2, 5.0)
+
+
+def test_park_returns_both_arms_and_opens_new_sessions(ready):
+    ready.start()
+    ready.follow()
+    ready.cockpit.park(True)
+    assert not ready.cockpit.engaged
+    assert all(s.arm.state is ArmState.CONNECTED for s in ready.sites)
+    assert until(lambda: ready.phases() == ["disarmed"] * 2, 5.0)

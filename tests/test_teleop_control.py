@@ -193,3 +193,15 @@ def test_damping_lead_is_proportional_to_speed_ends_at_the_goal_and_respects_lim
         step(0.5)
     assert max(ahead) == pytest.approx(0.1 * L.max_velocity, abs=1e-6)
     assert ahead[-1] == pytest.approx(0.0, abs=1e-6) and q[0] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_a_free_joint_has_no_speed_cap_and_may_stay_short_of_its_target():
+    b = Bench()
+    b.f = Follower([(-3.0, 3.0)] * 2, L, SpeedCap, free=[False, True])
+    b.run(0.1, [0.0, 2.0], deadman=False)
+    b.send([0.0, 2.0])
+    b.tick()
+    assert b.q[1] == pytest.approx(2.0)
+    b.blocked = True
+    b.run(2.0, [0.0, -2.0])
+    assert b.f.phase == "following"

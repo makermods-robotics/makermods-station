@@ -1,12 +1,13 @@
-"""`mm teleop dashboard`: the camera page plus the arm's live readings, served on this computer only.
+"""`mm teleop dashboard`: the cameras, the arms' live readings and, with leader arms, the controls, on one page.
 
-Read-only toward the arm. It adds the tokens to the requests it passes on, so the page needs none; the video
+Served on this computer only. It adds the tokens to the requests it passes on, so the page needs none; the video
 itself goes straight from the site to the browser.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -16,10 +17,12 @@ from pathlib import Path
 from typing import Optional
 
 from ..client import StationClient, StationError
+from .cockpit import ArmSpec, Cockpit
 
 PAGE = Path(__file__).parent.parent / "media" / "page.html"
 POLL_S = 0.05
 MAX_BODY = 256 * 1024
+CONTROL_PATHS = {"/control/start", "/control/stop", "/control/torque", "/control/park"}
 CAMERA_PATHS = {("GET", "/api/clock"), ("GET", "/api/state"), ("POST", "/api/offer")}
 
 
@@ -30,7 +33,7 @@ class ArmFeed:
         self.client = client
         self.latest = {"status": None, "state": None}
         self.times = {"status": 0.0, "state": 0.0}
-        self.error: Optional[str] = None
+        self.errors: dict[str, Optional[str]] = {"status": None, "state": None}
         self.done = threading.Event()
         for key in self.latest:
             threading.Thread(target=self._poll, args=(key,), daemon=True, name=f"arm-{key}").start()
@@ -38,18 +41,23 @@ class ArmFeed:
     def _poll(self, key: str) -> None:
         while not self.done.is_set():
             try:
-                self.latest[key], self.times[key], self.error = getattr(self.client, key)(), time.monotonic(), None
+                self.latest[key], self.times[key], self.errors[key] = getattr(self.client, key)(), time.monotonic(), None
             except StationError as e:
-                self.error = e.message
+                self.errors[key] = e.message
             self.done.wait(POLL_S)
 
     def snapshot(self) -> dict:
         age = time.monotonic() - min(self.times.values())
-        return {**self.latest, "age_ms": round(age * 1e3) if all(self.times.values()) else None, "error": self.error}
+        return {**self.latest, "age_ms": round(age * 1e3) if all(self.times.values()) else None, "error": self.errors["status"] or self.errors["state"]}
 
 
-def make_dashboard(client: StationClient, cameras: str, camera_token: str, port: int) -> ThreadingHTTPServer:
-    feed = ArmFeed(client)
+def make_dashboard(arms: list[ArmSpec], cameras: str, camera_token: str, port: int) -> ThreadingHTTPServer:
+    feeds = {a.name: ArmFeed(a.client) for a in arms}
+    cockpit = Cockpit(arms)
+
+    def snapshot() -> bytes:
+        return json.dumps({"arms": [{"name": n, **f.snapshot()} for n, f in feeds.items()],
+                           "control": cockpit.snapshot()}).encode()
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
@@ -79,7 +87,10 @@ def make_dashboard(client: StationClient, cameras: str, camera_token: str, port:
             if (method, self.path) == ("GET", "/"):
                 return self._reply(200, PAGE.read_bytes(), "text/html; charset=utf-8")
             if (method, self.path) == ("GET", "/arm"):
-                return self._reply(200, json.dumps(feed.snapshot()).encode())
+                cockpit.seen(self.headers.get("X-Page", ""))
+                return self._reply(200, snapshot())
+            if method == "POST" and self.path in CONTROL_PATHS:
+                return self._control()
             if (method, self.path) not in CAMERA_PATHS:
                 return self._error(404, "not found")
             size = int(self.headers.get("Content-Length") or 0)
@@ -96,6 +107,22 @@ def make_dashboard(client: StationClient, cameras: str, camera_token: str, port:
             except OSError as e:
                 self._error(502, f"camera sender unreachable: {e}")
 
+        def _control(self) -> None:
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(size, 4096)) or b"{}")
+                page, number, clear = str(body.get("page", "")), int(body.get("number", 0)), body.get("clear") is True
+            except (ValueError, AttributeError, TypeError):
+                return self._error(400, "bad request")
+            if self.path == "/control/start":
+                cockpit.start(page, number)
+            elif self.path == "/control/stop":
+                cockpit.stop(str(body.get("reason") or "stopped"), page, number)
+            else:
+                action = cockpit.torque_on if self.path == "/control/torque" else cockpit.park
+                threading.Thread(target=action, args=(clear,), daemon=True).start()
+            self._reply(200, snapshot())
+
         def do_GET(self):
             self._handle("GET")
 
@@ -106,20 +133,47 @@ def make_dashboard(client: StationClient, cameras: str, camera_token: str, port:
         daemon_threads = True
 
         def server_close(self):
-            feed.done.set()
+            cockpit.close()
+            for feed in feeds.values():
+                feed.done.set()
             super().server_close()
 
-    return Server(("127.0.0.1", port), Handler)
+    server = Server(("127.0.0.1", port), Handler)
+    server.cockpit = cockpit
+    return server
+
+
+def arm_spec(text: str, token: Optional[str]) -> ArmSpec:
+    """NAME=HOST[:PORT][,star:SERIAL_PORT]"""
+    name, _, rest = text.partition("=")
+    host, _, leader = rest.partition(",")
+    kind, _, port = leader.partition(":")
+    if not name or not host or (leader and (kind != "star" or not port)):
+        raise ValueError(f"--arm expects NAME=HOST[:PORT][,star:SERIAL_PORT], not {text!r}")
+
+    def star(joints):
+        from .operator import StarSource
+        return StarSource(port, joints)
+
+    return ArmSpec(name, StationClient(host, token, timeout=120.0), star if leader else None)
 
 
 def command(client: StationClient, a) -> int:
     if not a.cameras or not a.camera_token_file:
         print("mm: the dashboard needs --cameras URL and --camera-token-file FILE")
         return 2
-    server = make_dashboard(client, a.cameras.rstrip("/"), Path(a.camera_token_file).read_text().strip(), a.port)
-    print(f"http://127.0.0.1:{server.server_port}/  (Ctrl-C stops the page; the arm is not affected)", flush=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        arms = [arm_spec(x, client.token) for x in a.arm or [f"arm={client.url}" + (f",{a.leader}" if a.leader else "")]]
+    except ValueError as e:
+        print(f"mm: {e}")
+        return 2
+    server = make_dashboard(arms, a.cameras.rstrip("/"), Path(a.camera_token_file).read_text().strip(), a.port)
+    print(f"http://127.0.0.1:{server.server_port}/  (Ctrl-C closes the page: arms with torque on keep holding)", flush=True)
     try:
         server.serve_forever()
+    except KeyboardInterrupt:
+        pass
     finally:
         server.server_close()
     return 0

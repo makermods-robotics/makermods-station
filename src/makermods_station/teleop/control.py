@@ -21,7 +21,7 @@ from .wire import Command
 
 @dataclass(frozen=True)
 class Limits:
-    max_velocity: float = 0.6         # rad/s
+    max_velocity: float = 1.0         # rad/s
     max_acceleration: float = 3.0     # rad/s^2
     sync_velocity: float = 0.3        # rad/s
     sync_done: float = 0.03           # rad
@@ -29,7 +29,7 @@ class Limits:
     auto_resume_s: float = 1.0
     resume_window: float = 0.15       # rad
     max_echo_age_s: float = 0.4       # a command made on older state than this is refused
-    max_tracking_error: float = 0.25  # rad, commanded minus measured
+    max_tracking_error: float = 0.35  # rad, commanded minus measured
     tracking_error_s: float = 0.3
     max_dt: float = 0.02              # a late tick never banks motion
 
@@ -48,10 +48,13 @@ class Action:
 
 class Follower:
     def __init__(self, joint_limits: Sequence[tuple[float, float]], limits: Limits, shaper_factory,
-                 lead_s: Optional[Sequence[float]] = None):
-        """``lead_s``: per joint, how far ahead of the shaped target to command, in seconds of its present speed."""
+                 lead_s: Optional[Sequence[float]] = None, free: Optional[Sequence[bool]] = None):
+        """``lead_s``: per joint, how far ahead of the shaped target to command, in seconds of its present speed.
+        ``free``: joints that follow at the arm's own limits, and that may stop short of their target (a gripper
+        holding something)."""
         self.joint_limits = list(joint_limits)
         self.lead_s = list(lead_s) if lead_s is not None else [0.0] * len(self.joint_limits)
+        self.free = list(free) if free is not None else [False] * len(self.joint_limits)
         self.limits = limits
         self._shaper_factory = shaper_factory
         self._shaper = None
@@ -144,13 +147,16 @@ class Follower:
             return
         if self._resumable:
             self._resumable = False
-            if max(abs(g - m) for g, m in zip(self._goal, measured)) <= self.limits.resume_window:
+            if self._apart(self._goal, measured) <= self.limits.resume_window:
                 self._start("following", measured)
             else:
                 self._needs_release = True
                 self.reason = "leader moved during the gap: release the deadman and press it again"
         elif self._press_pending:
             self._start("syncing", measured)
+
+    def _apart(self, a: Sequence[float], b: Sequence[float]) -> float:
+        return max((abs(x - y) for x, y, free in zip(a, b, self.free) if not free), default=0.0)
 
     def _start(self, phase: str, measured: Sequence[float]) -> None:
         self.phase, self.reason = phase, ""
@@ -159,12 +165,12 @@ class Follower:
         self._shaper = self._shaper_factory(list(measured))
 
     def _move(self, now: float, dt: float, measured: Sequence[float]) -> Action:
-        n = len(measured)
         speed = self.limits.sync_velocity if self.phase == "syncing" else self.limits.max_velocity
-        target = self._shaper.step(self._goal, dt, [speed] * n, [self.limits.max_acceleration] * n)
-        if self.phase == "syncing" and max(abs(t - g) for t, g in zip(target, self._goal)) <= self.limits.sync_done:
+        target = self._shaper.step(self._goal, dt, [math.inf if f else speed for f in self.free],
+                                   [math.inf if f else self.limits.max_acceleration for f in self.free])
+        if self.phase == "syncing" and self._apart(target, self._goal) <= self.limits.sync_done:
             self.phase = "following"
-        if max(abs(t - m) for t, m in zip(target, measured)) > self.limits.max_tracking_error:
+        if self._apart(target, measured) > self.limits.max_tracking_error:
             self._error_since = now if self._error_since is None else self._error_since
             if now - self._error_since >= self.limits.tracking_error_s:
                 self.fault("the arm is not following: blocked or overloaded")

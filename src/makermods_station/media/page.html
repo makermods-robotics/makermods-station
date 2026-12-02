@@ -22,13 +22,20 @@
   .bad { border-color: var(--alarm); } .bad .alarm { display: grid; }
   dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 14px; margin: 0; padding: 6px 8px; }
   dl div { display: flex; justify-content: space-between; } dt { color: var(--dim); } dd { margin: 0; }
-  #arm { margin: 8px 8px 0; padding: 8px 12px; border: 2px solid var(--line); overflow-x: auto; }
-  #arm.bad { border-color: var(--alarm); }
-  #armState { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-bottom: 6px; }
-  #armState b { font-weight: 700; } #armState .on { color: #ffb84d; }
-  #arm table { border-collapse: collapse; width: 100%; } #arm th { text-align: right; font-weight: 400; color: var(--dim); }
-  #arm td { text-align: right; font-variant-numeric: tabular-nums; font-size: 15px; }
-  #arm th:first-child { text-align: left; }
+  #control { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 8px 8px 0; padding: 12px; border: 2px solid var(--line); }
+  #control[hidden] { display: none; }
+  #toggle { min-width: 300px; padding: 16px 24px; border: 0; border-radius: 6px; font-size: 20px; font-weight: 700; color: #fff; background: #1f7a3d; cursor: pointer; }
+  #toggle:disabled { background: #39414a; color: var(--dim); cursor: default; }
+  #control.live { border-color: #ffb84d; } #control.live #toggle { background: #c62828; }
+  #control .small { padding: 8px 14px; } #message { font-size: 15px; }
+  dialog { background: #16191c; color: inherit; border: 2px solid #ffb84d; max-width: 32em; font-size: 15px; } dialog button { padding: 8px 14px; margin-right: 8px; }
+  .arm { margin: 8px 8px 0; padding: 8px 12px; border: 2px solid var(--line); overflow-x: auto; }
+  .arm.bad { border-color: var(--alarm); }
+  .armState { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-bottom: 6px; }
+  .armState b { font-weight: 700; } .armState .on { color: #ffb84d; }
+  .arm table { border-collapse: collapse; width: 100%; } .arm th { text-align: right; font-weight: 400; color: var(--dim); }
+  .arm td { text-align: right; font-variant-numeric: tabular-nums; font-size: 15px; }
+  .arm th:first-child { text-align: left; }
 </style>
 </head>
 <body>
@@ -38,10 +45,14 @@
   <label>jitter buffer target <input id="jitter" type="number" min="0" max="1000" step="10"> ms</label>
   <button id="connect" hidden>Take over</button>
 </header>
-<section id="arm" hidden>
-  <div id="armState" role="status"></div>
-  <table><thead></thead><tbody></tbody></table>
+<section id="control" hidden>
+  <button id="toggle" disabled>connecting</button>
+  <button id="torque" class="small">Turn torque on</button>
+  <button id="park" class="small">Park arms</button>
+  <span id="message" role="status"></span>
 </section>
+<dialog id="confirm"><p id="question"></p><button id="yes">Nobody is near the arms</button><button id="no">Cancel</button></dialog>
+<div id="arms"></div>
 <main id="grid"></main>
 <script>
 "use strict";
@@ -54,13 +65,14 @@ const token = sessionStorage.getItem("token") || "";
 history.replaceState(null, "", location.pathname);
 byId("jitter").value = fragment.get("jitter") ?? "0";
 
+const pageId = Array.from(crypto.getRandomValues(new Uint32Array(3))).join("-");
 let connection = null, session = null, attempt = 0, feeds = [], link = {}, server = null;
 let clock = null;
 const clockSamples = [];
 
 async function api(path, body) {
   const response = await fetch(path, {
-    method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${token}` },
+    method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${token}`, "X-Page": pageId },
     body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) });
   const value = await response.json();
   if (!response.ok) throw Object.assign(new Error(value.error), { status: response.status });
@@ -238,31 +250,100 @@ function row(tag, title, values) {
   line.append(cell("th", title), ...values.map(value => cell(tag, value)));
   return line;
 }
-function renderArm({ status, state, age_ms, error }) {
-  const old = age_ms === null || age_ms > 1000;
+const panels = new Map();
+function panel(name) {
+  if (!panels.has(name)) {
+    const box = document.createElement("section"), state = document.createElement("div"), table = document.createElement("table");
+    box.className = "arm"; state.className = "armState"; table.append(document.createElement("thead"), document.createElement("tbody"));
+    box.append(state, table); byId("arms").append(box); panels.set(name, box);
+  }
+  return panels.get(name);
+}
+function renderArm({ name, status, state, age_ms, error }, leader) {
+  const box = panel(name), old = age_ms === null || age_ms > 1000;
   const torque = status?.torque === "on", teleop = status?.teleop;
-  byId("arm").classList.toggle("bad", old || Boolean(status?.fault) || teleop?.phase === "fault");
+  box.classList.toggle("bad", old || Boolean(status?.fault) || teleop?.phase === "fault");
   const torqueLabel = cell("b", torque ? "TORQUE ON" : "torque off");
   torqueLabel.classList.toggle("on", torque);
-  const items = [old ? cell("b", `NO ARM DATA ${error || ""}`) : torqueLabel,
-    cell("span", teleop ? `operator: ${teleop.phase}${teleop.reason ? ` (${teleop.reason})` : ""}` : "no operator connected"),
+  const items = [cell("b", name), old ? cell("b", `NO ARM DATA ${error || ""}`) : torqueLabel,
+    cell("span", teleop ? `${teleop.phase}${teleop.reason ? ` (${teleop.reason})` : ""}` : "no operator connected"),
     cell("span", `control loop ${num(status?.loop_hz, 0)} Hz`), cell("span", `reading age ${num(age_ms)} ms`)];
+  if (leader) items.push(cell("span", leader.error ? `leader: ${leader.error}` : "leader connected"));
   if (status?.fault) items.push(cell("b", `FAULT ${status.fault}`));
-  byId("armState").replaceChildren(...items);
+  box.querySelector(".armState").replaceChildren(...items);
   if (!state) return;
   const degrees = values => values.map(value => value === null ? "-" : num(value * 180 / Math.PI, 1));
-  document.querySelector("#arm thead").replaceChildren(row("th", "joint", state.joints));
-  document.querySelector("#arm tbody").replaceChildren(row("td", "position, deg", degrees(state.q)),
+  box.querySelector("thead").replaceChildren(row("th", "joint", state.joints));
+  box.querySelector("tbody").replaceChildren(row("td", "position, deg", degrees(state.q)),
     row("td", "velocity, deg/s", degrees(state.dq)), row("td", "torque, N·m", state.tau.map(value => num(value, 2))),
     row("td", "temperature, °C", state.temp.map(value => num(value))));
 }
+
+// `live` is what the operator last asked for, so a second press always stops even before the server has answered.
+let live = false, pending = 0, number = 0, view = null;
+async function control(action, extra = {}) {
+  pending += 1;
+  const mine = ++number;
+  try {
+    const value = await api(`/control/${action}`, { page: pageId, number: mine, ...extra });
+    if (mine === number) render(value);
+  }
+  catch (error) { live = false; byId("message").textContent = `no answer: ${error.message}`; }
+  finally { pending -= 1; }
+}
+function toggle() {
+  if (byId("confirm").open || !view?.control.available) return;
+  live = !live;
+  control(live ? "start" : "stop");
+  renderControl();
+}
+function renderControl() {
+  const c = view.control, torque = view.arms.some(arm => arm.status?.torque === "on");
+  const held = Object.values(c.arms).every(arm => arm.phase === "held" && !arm.error);
+  byId("control").hidden = !c.available;
+  byId("control").classList.toggle("live", live);
+  byId("toggle").disabled = !live && !held;
+  byId("toggle").textContent = live ? "STOP CONTROL (Space)" : held ? "START CONTROL (Space)" : torque ? "not ready" : "torque is off";
+  byId("torque").disabled = live || c.busy || held; byId("park").disabled = c.busy || !torque;
+  byId("message").textContent = live ? "CONTROLLING: the arms follow the leaders" : c.message;
+}
+function render(value) {
+  view = value;
+  live = value.control.engaged;
+  value.arms.forEach(arm => renderArm(arm, value.control.arms[arm.name]));
+  renderControl();
+}
+function ask(question, action) {
+  byId("question").textContent = question;
+  byId("yes").onclick = () => { byId("confirm").close(); control(action, { clear: true }); };
+  byId("confirm").showModal();
+  byId("no").focus();
+}
+byId("no").onclick = () => byId("confirm").close();
+byId("toggle").onclick = toggle;
+byId("torque").onclick = () => ask("Torque comes ON and the arms hold where they are. Is everyone clear, with a hand on the e-stop?", "torque");
+byId("park").onclick = () => ask("The arms move back to where torque came on, one after the other, then torque goes off. Is everyone clear?", "park");
+// Space never presses a focused button, so it can only ever start or stop control.
+for (const type of ["keydown", "keyup"]) addEventListener(type, event => {
+  if (event.code !== "Space" || !view?.control.available) return;
+  event.preventDefault();
+  if (type === "keydown" && !event.repeat) toggle();
+}, { capture: true });
+// Space only reaches this page while it has the focus, so control ends when the focus goes elsewhere.
+addEventListener("blur", () => { if (live) { live = false; control("stop", { reason: "the dashboard lost focus" }); renderControl(); } });
+
 // Only the operator's local dashboard serves /arm; the camera sender alone shows just the cameras.
 let hasArm = true;
 every(100, async () => {
   if (!hasArm) return;
-  try { renderArm(await api("/arm")); byId("arm").hidden = false; } catch (error) {
+  const asked = number;
+  try {
+    const value = await api("/arm");
+    // A reply from before the latest press would show the state that press has just changed.
+    if (asked === number && !pending) render(value);
+  } catch (error) {
     if (error.status === 404 || error.status === 401) hasArm = false;
-    else if (!byId("arm").hidden) renderArm({ age_ms: null, error: error.message });
+    else if (view) { live = false; byId("message").textContent = `no dashboard server: ${error.message}`; byId("toggle").disabled = true; }
   }
 });
 

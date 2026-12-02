@@ -103,13 +103,14 @@ class Operator:
                 if self.target is not None and s.phase == "following":
                     self.tracking.append(max(abs(a - b) for a, b in zip(self.target, s.q)))
 
-    def run(self, seconds: Optional[float] = None, report: Optional[Callable[[dict], None]] = None) -> dict:
+    def run(self, seconds: Optional[float] = None, report: Optional[Callable[[dict], None]] = None,
+            stop: Optional[threading.Event] = None) -> dict:
         receiver = threading.Thread(target=self._receive, daemon=True, name="teleop-state")
         receiver.start()
         start = time.monotonic()
         next_report, i = start + 1.0, 0
         try:
-            while seconds is None or time.monotonic() - start < seconds:
+            while (seconds is None or time.monotonic() - start < seconds) and not (stop and stop.is_set()):
                 with self.lock:
                     echo = self.latest.seq if self.latest else 0
                 sampled = time.monotonic()
