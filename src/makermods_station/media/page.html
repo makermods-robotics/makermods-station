@@ -16,10 +16,10 @@
   figure { margin: 0; border: 2px solid var(--line); }
   .view { position: relative; aspect-ratio: 4 / 3; background: #000; }
   video { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .name { position: absolute; left: 6px; top: 6px; padding: 1px 6px; background: #000a; }
-  .alarm { position: absolute; inset: 0; display: none; place-items: center; text-align: center;
-           font-size: 26px; font-weight: 700; color: #fff; background: #a00000a6; }
-  .bad { border-color: var(--alarm); } .bad .alarm { display: grid; }
+  .bar { display: flex; justify-content: space-between; gap: 12px; padding: 4px 8px; }
+  .alarm { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .alarm::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #3fb950; }
+  .bad .alarm { color: #e3b341; } .bad .alarm::before { background: #e3b341; }
   dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 14px; margin: 0; padding: 6px 8px; }
   dl div { display: flex; justify-content: space-between; } dt { color: var(--dim); } dd { margin: 0; }
   #control { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 8px 8px 0; padding: 12px; border: 2px solid var(--line); }
@@ -100,12 +100,14 @@ class Feed {
   constructor(name) {
     this.name = name; this.lastFrame = null; this.ages = []; this.stats = {}; this.previous = null; this.staleCount = 0;
     this.figure = document.createElement("figure");
-    const view = document.createElement("div"); view.className = "view";
+    const bar = document.createElement("div"), view = document.createElement("div"); bar.className = "bar"; view.className = "view";
     this.video = Object.assign(document.createElement("video"), { muted: true, autoplay: true, playsInline: true });
-    this.alarm = Object.assign(document.createElement("div"), { className: "alarm" });
-    view.append(this.video, Object.assign(document.createElement("div"), { className: "name", textContent: name }), this.alarm);
+    this.alarm = Object.assign(document.createElement("span"), { className: "alarm" });
+    this.problem = "";
+    bar.append(Object.assign(document.createElement("span"), { textContent: name }), this.alarm);
+    view.append(this.video);
     this.list = document.createElement("dl");
-    this.figure.append(view, this.list);
+    this.figure.append(bar, view, this.list);
     const onFrame = (now, frame) => {
       this.lastFrame = performance.now();
       if (frame.rtpTimestamp !== undefined && clock) {
@@ -171,11 +173,13 @@ class Feed {
     const camera = server?.cameras.find(entry => entry.name === this.name);
     let text = "";
     if (silent > STALE_MS) {
-      text = silent === Infinity ? "NO VIDEO" : `STALE ${(silent / 1000).toFixed(1)} s`;
+      text = silent === Infinity ? "no video" : `stale ${(silent / 1000).toFixed(1)} s`;
       if (camera && camera.status !== "live") text += ` (${camera.status})`;
-    } else if (age > STALE_MS) text = `LATE ${age.toFixed(0)} ms`;
-    if (text && !this.alarm.textContent) this.staleCount += 1;
-    if (this.alarm.textContent !== text) this.alarm.textContent = text;
+    } else if (age > STALE_MS) text = `late ${age.toFixed(0)} ms`;
+    if (text && !this.problem) this.staleCount += 1;
+    if (Boolean(this.problem) !== Boolean(text)) report({ camera: this.name, video: text || "ok" });
+    this.problem = text;
+    if (this.alarm.textContent !== (text || "live")) this.alarm.textContent = text || "live";
     this.figure.classList.toggle("bad", Boolean(text));
   }
 }
@@ -284,6 +288,16 @@ function renderArm({ name, status, state, age_ms, error }, leader) {
     row("td", "temperature, °C", state.temp.map(value => num(value))));
 }
 
+// The operator's dashboard keeps these lines in its log, next to its own, to find out later why a view went stale.
+function report(entry) {
+  if (!hasArm || !view) return;
+  api("/log", { at: Date.now(), ...entry }).catch(() => {});
+}
+every(1000, async () => {
+  if (connection) report({ rtc: connection.connectionState, rtt: Math.round(link.rtt), feeds: Object.fromEntries(feeds.map(feed => [feed.name,
+    [num(feed.stats.decodedFps, 0), feed.stats.lost, feed.stats.nacks, feed.stats.freezes, num(feed.stats.jitterBufferMs, 0), num(feed.stats.shownAgeMs)]])) });
+});
+
 // `live` is what the operator last asked for, so a second press always stops even before the server has answered.
 let live = false, pending = 0, number = 0, view = null;
 async function control(action, extra = {}) {
@@ -310,7 +324,7 @@ function renderControl() {
   byId("toggle").disabled = !live && !held;
   byId("toggle").textContent = live ? "STOP CONTROL (Space)" : held ? "START CONTROL (Space)" : torque ? "not ready" : "torque is off";
   byId("torque").disabled = live || c.busy || held; byId("park").disabled = c.busy || !torque;
-  byId("message").textContent = live ? "CONTROLLING: the arms follow the leaders" : c.message;
+  byId("message").textContent = live && !c.paused ? "CONTROLLING: the arms follow the leaders" : c.message;
 }
 function render(value) {
   view = value;

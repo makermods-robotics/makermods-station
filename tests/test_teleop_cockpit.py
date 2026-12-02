@@ -131,6 +131,68 @@ def test_one_arm_faulting_holds_both_and_needs_a_new_press(ready):
     assert until(lambda: ready.phases() == ["held"] * 2, 5.0)
 
 
+def cut_link(op):
+    """Both directions of one operator's UDP link, until the returned function is called."""
+    send, opened = op._send, op.channel.open_state
+    op._send, op.channel.open_state = (lambda c: None), (lambda data: None)
+
+    def restore():
+        op._send, op.channel.open_state = send, opened
+    return restore
+
+
+def keep_page_alive(rig, seconds, condition=lambda: False):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not condition():
+        rig.cockpit.seen("page")
+        time.sleep(0.02)
+    return condition()
+
+
+def test_a_lost_link_holds_both_arms_then_they_resume_slowly_toward_the_leaders(ready):
+    ready.start()
+    ready.follow()
+    restore = cut_link(ready.cockpit.drivers[0].op)
+    assert keep_page_alive(ready, 2.0, lambda: ready.cockpit.paused_at is not None)
+    assert keep_page_alive(ready, 2.0, lambda: all(s.host.session.follower.phase == "held" for s in ready.sites))
+    ready.leaders["left"].q[0] = 0.5
+    keep_page_alive(ready, 3.0)
+    assert ready.cockpit.engaged and abs(ready.sites[0].sim.positions[0]) < 0.03
+    restore()
+    peak, last, when = 0.0, ready.sites[0].sim.positions[0], time.monotonic()
+    end = time.monotonic() + 1.8
+    while time.monotonic() < end:
+        ready.cockpit.seen("page")
+        time.sleep(0.1)
+        now, position = time.monotonic(), ready.sites[0].sim.positions[0]
+        peak, last, when = max(peak, abs(position - last) / (now - when)), position, now
+    assert 0.02 < last and peak < 0.6
+    assert keep_page_alive(ready, 5.0, lambda: ready.phases() == ["following"] * 2)
+    assert keep_page_alive(ready, 2.0, lambda: abs(ready.sites[0].sim.positions[0] - 0.5) < 0.03)
+
+
+def test_a_long_outage_needs_a_new_press(ready, monkeypatch):
+    monkeypatch.setattr(cockpit_mod, "MAX_OUTAGE_S", 1.0)
+    ready.start()
+    ready.follow()
+    restore = cut_link(ready.cockpit.drivers[0].op)
+    assert keep_page_alive(ready, 4.0, lambda: not ready.cockpit.engaged)
+    restore()
+    keep_page_alive(ready, 1.5)
+    assert ready.phases() == ["held"] * 2 and "press start" in ready.cockpit.message
+
+
+def test_stop_during_an_outage_stays_stopped(ready):
+    ready.start()
+    ready.follow()
+    restore = cut_link(ready.cockpit.drivers[0].op)
+    assert keep_page_alive(ready, 2.0, lambda: ready.cockpit.paused_at is not None)
+    ready.cockpit.stop("stopped", "page", 50)
+    restore()
+    keep_page_alive(ready, 1.5)
+    assert not ready.cockpit.engaged and ready.phases() == ["held"] * 2
+
+
 def test_park_returns_both_arms_and_opens_new_sessions(ready):
     ready.start()
     ready.follow()

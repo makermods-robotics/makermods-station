@@ -135,3 +135,14 @@ def test_a_dead_connection_does_not_freeze_the_readings():
     finally:
         feed.done.set()
         listener.close()
+
+
+def test_the_page_can_write_to_the_log_but_not_break_it(dashboard, caplog):
+    url, _, _ = dashboard
+    caplog.set_level("INFO")
+    body = b"x" * 5000 + b"\nforged line"
+    request = urllib.request.Request(url + "/log", data=body, headers={"Authorization": "x"})
+    with urllib.request.urlopen(request, timeout=5) as r:
+        assert r.status == 200
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("page ")]
+    assert len(lines) == 1 and "\n" not in lines[0] and len(lines[0]) < 2100

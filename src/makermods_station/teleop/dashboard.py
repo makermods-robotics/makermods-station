@@ -21,10 +21,13 @@ from typing import Optional
 from ..client import StationClient, StationError
 from .cockpit import ArmSpec, Cockpit
 
+log = logging.getLogger("makermods_station.teleop.dashboard")
+
 PAGE = Path(__file__).parent.parent / "media" / "page.html"
 POLL_S = 0.2
 POLL_TIMEOUT_S = 1.0       # a request on a dead connection must not freeze the page for longer than this
 MAX_BODY = 256 * 1024
+MAX_PAGE_LOG = 2000
 CONTROL_PATHS = {"/control/start", "/control/stop", "/control/torque", "/control/park"}
 CAMERA_PATHS = {("GET", "/api/clock"), ("GET", "/api/state"), ("POST", "/api/offer")}
 
@@ -114,6 +117,10 @@ def make_dashboard(arms: list[ArmSpec], cameras: str, camera_token: str, port: i
                 return self._reply(200, snapshot())
             if method == "POST" and self.path in CONTROL_PATHS:
                 return self._control()
+            if (method, self.path) == ("POST", "/log"):
+                size = int(self.headers.get("Content-Length") or 0)
+                log.info("page %s", json.dumps(self.rfile.read(min(max(size, 0), MAX_PAGE_LOG)).decode(errors="replace")))
+                return self._reply(200, b"{}")
             if (method, self.path) not in CAMERA_PATHS:
                 return self._error(404, "not found")
             size = int(self.headers.get("Content-Length") or 0)

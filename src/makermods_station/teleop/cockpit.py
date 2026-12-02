@@ -1,7 +1,10 @@
 """Start/stop control of one or two remote arms from one page, each driven by its own leader.
 
 ``start`` engages every arm and ``stop`` holds every arm. Control also stops by itself, for all arms, when the page
-that started it goes quiet, when a leader fails, or when any arm stops following. Starting again is always a new press.
+that started it goes quiet, when a leader fails or when an arm faults; starting again is then a new press.
+
+A lost link only pauses: every arm holds, and once all links have been steady for ``STEADY_S`` each arm is engaged again,
+which the site always begins with a slow sync to its leader. An outage longer than ``MAX_OUTAGE_S`` ends control.
 """
 
 from __future__ import annotations
@@ -21,6 +24,9 @@ log = logging.getLogger("makermods_station.teleop.cockpit")
 PAGE_SILENT_S = 1.5
 ENGAGE_GRACE_S = 1.0       # a fresh start may take this long to show as following
 RECONNECT_S = 2.0
+STALE_S = 0.3              # no packet from an arm for this long: its link is down
+STEADY_S = 0.5
+MAX_OUTAGE_S = 15.0
 WATCH_S = 0.05
 
 
@@ -80,6 +86,10 @@ class Driver:
     def _failed(self, error: str) -> None:
         self.error = error
 
+    def silent_s(self) -> float:
+        op = self.op
+        return 1e9 if op is None or op._arrived is None else time.monotonic() - op._arrived
+
     def _run(self) -> None:
         while not self.closing.is_set():
             op = None
@@ -115,7 +125,9 @@ class Cockpit:
         self.newest: dict[str, int] = {}
         self.moving: set[str] = set()     # arms seen moving since the last start
         self.specs = [s for s in specs if s.source is not None]
-        self.drivers = [Driver(s, lambda: self.engaged) for s in self.specs]
+        self.paused_at: Optional[float] = None
+        self.steady_since: Optional[float] = None
+        self.drivers = [Driver(s, lambda: self.engaged and self.paused_at is None) for s in self.specs]
         self.done = threading.Event()
         threading.Thread(target=self._watch, daemon=True, name="cockpit-watch").start()
 
@@ -149,6 +161,7 @@ class Cockpit:
                 return
             self.page, self.page_seen, self.engaged_at = page, self.clock(), self.clock()
             self.moving.clear()
+            self.paused_at = self.steady_since = None
             self.engaged, self.message = True, ""
 
     def stop(self, reason: str = "stopped", page: str = "", number: int = 0) -> None:
@@ -157,6 +170,7 @@ class Cockpit:
                 self._fresh(page, number)
             if self.engaged:
                 self.engaged, self.message = False, reason
+                self.paused_at = self.steady_since = None
                 log.info("control stopped: %s", reason)
 
     def _watch(self) -> None:
@@ -169,10 +183,45 @@ class Cockpit:
             for d in self.drivers:
                 if d.error:
                     self.stop(f"{d.spec.name}: {d.error}")
+                elif d.phase in ("fault", "disarmed"):
+                    self.stop(f"{d.spec.name} stopped following ({d.phase})")
+            if not self.engaged:
+                continue
+            if self.paused_at is not None:
+                self._try_resume(now)
+                continue
+            for d in self.drivers:
+                if d.silent_s() > STALE_S:
+                    self._pause(now, f"{d.spec.name}: link lost")
                 elif d.phase in ("syncing", "following"):
                     self.moving.add(d.spec.name)
-                elif d.phase == "fault" or d.spec.name in self.moving or now - self.engaged_at > ENGAGE_GRACE_S:
-                    self.stop(f"{d.spec.name} stopped following ({d.phase})")
+                elif d.spec.name in self.moving:
+                    self._pause(now, f"{d.spec.name}: holding, commands did not arrive")
+                elif now - self.engaged_at > ENGAGE_GRACE_S:
+                    self.stop(f"{d.spec.name} did not start ({d.phase})")
+
+    def _pause(self, now: float, reason: str) -> None:
+        with self.lock:
+            if self.engaged and self.paused_at is None:
+                self.paused_at, self.steady_since = now, None
+                self.message = f"{reason}. The arms hold and resume by themselves"
+                log.info("paused: %s", reason)
+
+    def _try_resume(self, now: float) -> None:
+        if now - self.paused_at > MAX_OUTAGE_S:
+            self.stop(f"the link was down for more than {MAX_OUTAGE_S:.0f} s: press start again")
+            return
+        # Every arm must have reported that it holds, which also shows that it has seen the deadman released.
+        if any(d.silent_s() > STALE_S or d.phase != "held" for d in self.drivers):
+            self.steady_since = None
+            return
+        self.steady_since = now if self.steady_since is None else self.steady_since
+        if now - self.steady_since >= STEADY_S:
+            with self.lock:
+                if self.engaged:
+                    self.moving.clear()
+                    self.engaged_at, self.paused_at, self.steady_since, self.message = now, None, None, ""
+                    log.info("resumed")
 
     def torque_on(self, confirm_clear: bool) -> None:
         self._each("torque on", lambda d: d.spec.client._post(
@@ -210,7 +259,7 @@ class Cockpit:
             self.busy.release()
 
     def snapshot(self) -> dict:
-        return {"available": bool(self.drivers), "engaged": self.engaged, "message": self.message,
+        return {"available": bool(self.drivers), "engaged": self.engaged, "paused": self.paused_at is not None, "message": self.message,
                 "busy": self.busy.locked(), "arms": {d.spec.name: {"phase": d.phase, "error": d.error, **d.tool()}
                                                      for d in self.drivers}}
 

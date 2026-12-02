@@ -276,7 +276,8 @@ mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token \
 - **Torque comes on** only near the folded rest pose, with every joint inside its limits, nobody
   having moved the arm for 10 s, and `confirm_clear`. It goes off only through `park`.
 - **The dashboard has one button, or Space, to start and stop** all arms together. It also stops by itself when the page
-  loses the focus, closes or goes quiet, when a leader fails, or when an arm stops following. An arm without `,star:...`
+  loses the focus, closes or goes quiet, when a leader fails, or when an arm faults. **After a lost link of up to 15 s the
+  arms resume by themselves**, slowly, toward where the leaders are then: nobody may go near an arm that only looks idle. An arm without `,star:...`
   is view only. Each arm needs its own `mm-teleop-host` on its own port.
 - **Pruner:** with `mm-teleop-host --pruner <serial port>`, the trigger of a leader whose arm has no gripper presses the
   pruner (`R1`) and letting go releases it (`R0`). It works only while the arm is following, after the trigger was seen
