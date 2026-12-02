@@ -6,8 +6,10 @@ itself goes straight from the site to the browser.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import math
 import threading
 import time
 import urllib.error
@@ -20,22 +22,26 @@ from ..client import StationClient, StationError
 from .cockpit import ArmSpec, Cockpit
 
 PAGE = Path(__file__).parent.parent / "media" / "page.html"
-POLL_S = 0.05
+POLL_S = 0.2
+POLL_TIMEOUT_S = 1.0       # a request on a dead connection must not freeze the page for longer than this
 MAX_BODY = 256 * 1024
 CONTROL_PATHS = {"/control/start", "/control/stop", "/control/torque", "/control/park"}
 CAMERA_PATHS = {("GET", "/api/clock"), ("GET", "/api/state"), ("POST", "/api/offer")}
 
 
 class ArmFeed:
-    """The newest reading of the site host, polled so an operator session is never taken."""
+    """The newest reading of the site host, polled so an operator session is never taken. An arm with a leader takes
+    its joints and torque from the operator's UDP stream instead (see ``joined``)."""
 
-    def __init__(self, client: StationClient):
-        self.client = client
+    def __init__(self, client: StationClient, joints: bool = True):
+        self.client = copy.copy(client)
+        self.client.timeout = POLL_TIMEOUT_S
+        self.joints = joints
         self.latest = {"status": None, "state": None}
         self.times = {"status": 0.0, "state": 0.0}
         self.errors: dict[str, Optional[str]] = {"status": None, "state": None}
         self.done = threading.Event()
-        for key in self.latest:
+        for key in self.latest if joints else ("status",):
             threading.Thread(target=self._poll, args=(key,), daemon=True, name=f"arm-{key}").start()
 
     def _poll(self, key: str) -> None:
@@ -46,17 +52,34 @@ class ArmFeed:
                 self.errors[key] = e.message
             self.done.wait(POLL_S)
 
+    def joined(self, op) -> Optional[dict]:
+        """This arm as the operator's newest UDP packet shows it; None without one."""
+        s, arrived = (None, None) if op is None else (op.latest, op._arrived)
+        if s is None or arrived is None:
+            return None
+        finite = lambda xs: [x if math.isfinite(x) else None for x in xs]   # noqa: E731
+        status = {**(self.latest["status"] or {}), "torque": "off" if s.phase == "disarmed" else "on"}
+        return {"status": status, "error": self.errors["status"], "age_ms": round((time.monotonic() - arrived) * 1e3),
+                "state": {"joints": op.joints, "q": finite(s.q), "dq": finite(s.dq), "tau": finite(s.tau), "temp": finite(s.temp)}}
+
     def snapshot(self) -> dict:
+        if not self.joints:
+            return {"status": self.latest["status"], "state": None, "age_ms": None, "error": self.errors["status"]}
         age = time.monotonic() - min(self.times.values())
         return {**self.latest, "age_ms": round(age * 1e3) if all(self.times.values()) else None, "error": self.errors["status"] or self.errors["state"]}
 
 
 def make_dashboard(arms: list[ArmSpec], cameras: str, camera_token: str, port: int) -> ThreadingHTTPServer:
-    feeds = {a.name: ArmFeed(a.client) for a in arms}
+    feeds = {a.name: ArmFeed(a.client, joints=a.source is None) for a in arms}
     cockpit = Cockpit(arms)
+    drivers = {d.spec.name: d for d in cockpit.drivers}
+
+    def arm(name: str, feed: ArmFeed) -> dict:
+        driver = drivers.get(name)
+        return {"name": name, **((feed.joined(driver.op) if driver else None) or feed.snapshot())}
 
     def snapshot() -> bytes:
-        return json.dumps({"arms": [{"name": n, **f.snapshot()} for n, f in feeds.items()],
+        return json.dumps({"arms": [arm(n, f) for n, f in feeds.items()],
                            "control": cockpit.snapshot()}).encode()
 
     class Handler(BaseHTTPRequestHandler):

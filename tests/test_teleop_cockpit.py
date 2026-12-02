@@ -1,4 +1,7 @@
+import json
+import threading
 import time
+import urllib.request
 
 import pytest
 
@@ -7,6 +10,7 @@ from metal_arm.arm import ArmState
 
 from makermods_station.teleop import cockpit as cockpit_mod
 from makermods_station.teleop.cockpit import ArmSpec, Cockpit
+from makermods_station.teleop.dashboard import make_dashboard
 from test_teleop_host import Site, short_quiet_time, until  # noqa: F401
 
 
@@ -134,3 +138,25 @@ def test_park_returns_both_arms_and_opens_new_sessions(ready):
     assert not ready.cockpit.engaged
     assert all(s.arm.state is ArmState.CONNECTED for s in ready.sites)
     assert until(lambda: ready.phases() == ["disarmed"] * 2, 5.0)
+
+
+def test_a_driven_arm_shows_its_udp_readings_and_torque():
+    site = Site()
+    server = make_dashboard([ArmSpec("left", site.client, Leader)], "http://127.0.0.1:9", "t", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def arm():
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/arm", headers={"Authorization": "x"})
+        return json.load(urllib.request.urlopen(request, timeout=5))["arms"][0]
+
+    try:
+        assert until(lambda: arm()["state"] is not None)
+        assert arm()["status"]["torque"] == "off" and arm()["age_ms"] < 500
+        assert len(arm()["state"]["q"]) == len(site.arm.joint_names)
+        time.sleep(0.3)
+        server.cockpit.torque_on(True)
+        assert until(lambda: arm()["status"]["torque"] == "on")
+    finally:
+        server.shutdown()
+        server.server_close()
+        site.close()

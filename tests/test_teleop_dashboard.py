@@ -1,4 +1,5 @@
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -7,12 +8,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from makermods_station.client import StationError
+from makermods_station.client import StationClient, StationError
 from makermods_station.teleop.cockpit import ArmSpec
-from makermods_station.teleop.dashboard import arm_spec, make_dashboard
+from makermods_station.teleop.dashboard import POLL_TIMEOUT_S, ArmFeed, arm_spec, make_dashboard
 
 
 class FakeSite:
+    timeout = 15.0
+
+    def __copy__(self):
+        return self
+
     down = False
 
     def status(self):
@@ -98,3 +104,34 @@ def test_arm_arguments():
     for bad in ("left", "=h", "left=h,foo:/dev/x", "left=h,star:"):
         with pytest.raises(ValueError):
             arm_spec(bad, "t")
+
+
+def test_a_dead_connection_does_not_freeze_the_readings():
+    listener, stalled, held = socket.create_server(("127.0.0.1", 0)), threading.Event(), []
+
+    def serve():
+        while True:
+            try:
+                c, _ = listener.accept()
+            except OSError:
+                return
+            if stalled.is_set():
+                held.append(c)
+                continue
+            c.recv(4096)
+            c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            c.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    feed = ArmFeed(StationClient(f"127.0.0.1:{listener.getsockname()[1]}", "t", timeout=120.0))
+    try:
+        time.sleep(0.6)
+        stalled.set()
+        time.sleep(0.6)
+        assert held
+        stalled.clear()
+        time.sleep(POLL_TIMEOUT_S + 1.0)
+        assert feed.snapshot()["age_ms"] < 800
+    finally:
+        feed.done.set()
+        listener.close()

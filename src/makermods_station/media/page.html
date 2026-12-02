@@ -363,6 +363,20 @@ every(2000, async () => {
   else if (server.session.id !== session) replaced();
 });
 setInterval(() => feeds.forEach(feed => feed.checkFreshness()), 50);
+// Chrome takes 15 s or more to call a dead connection failed. When every working camera has been silent for a while
+// and the sender still answers, a new connection is quicker.
+const SILENT_MS = 4000;
+let reconnectedAt = performance.now();
+every(500, async () => {
+  const now = performance.now();
+  const working = feeds.filter(feed => server?.cameras.find(camera => camera.name === feed.name)?.status === "live");
+  if (!connection || !working.length || now - reconnectedAt < 2 * SILENT_MS) return;
+  if (working.some(feed => feed.lastFrame !== null && now - feed.lastFrame < SILENT_MS)) return;
+  const state = await api("/api/state");
+  if (state.session && state.session.id !== session) return;
+  reconnectedAt = performance.now();
+  connect();
+});
 connect();
 </script>
 </body>
