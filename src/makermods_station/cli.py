@@ -297,7 +297,10 @@ def cmd_runs(c: StationClient, a) -> int:
 
 
 def cmd_teleop(c: StationClient, a) -> int:
-    from .teleop.operator import command
+    if a.action == "dashboard":
+        from .teleop.dashboard import command
+    else:
+        from .teleop.operator import command
     return command(c, a)
 
 
@@ -358,10 +361,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", help="pull: file (default ID.csv)")
     p.add_argument("--limit", type=int, default=20)
     p.set_defaults(fn=cmd_runs)
-    p = add("teleop", help="drive a remote arm with a leader arm: test the link, drive, park")
-    p.add_argument("action", choices=["test", "drive", "park"])
+    p = add("teleop", help="drive a remote arm with a leader arm: test the link, drive, park, dashboard")
+    p.add_argument("action", choices=["test", "drive", "park", "dashboard"])
     p.add_argument("--leader", help="star:<serial port>")
     p.add_argument("--seconds", type=float, help="stop after this long (default: until Ctrl-C)")
+    p.add_argument("--cameras", help="dashboard: the camera sender's URL")
+    p.add_argument("--camera-token-file", help="dashboard: file with the camera sender's token")
+    p.add_argument("--port", type=int, default=8720, help="dashboard: local port (default 8720)")
     p.set_defaults(fn=cmd_teleop)
     return ap
 

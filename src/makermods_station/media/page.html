@@ -22,6 +22,13 @@
   .bad { border-color: var(--alarm); } .bad .alarm { display: grid; }
   dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 14px; margin: 0; padding: 6px 8px; }
   dl div { display: flex; justify-content: space-between; } dt { color: var(--dim); } dd { margin: 0; }
+  #arm { margin: 8px 8px 0; padding: 8px 12px; border: 2px solid var(--line); overflow-x: auto; }
+  #arm.bad { border-color: var(--alarm); }
+  #armState { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-bottom: 6px; }
+  #armState b { font-weight: 700; } #armState .on { color: #ffb84d; }
+  #arm table { border-collapse: collapse; width: 100%; } #arm th { text-align: right; font-weight: 400; color: var(--dim); }
+  #arm td { text-align: right; font-variant-numeric: tabular-nums; font-size: 15px; }
+  #arm th:first-child { text-align: left; }
 </style>
 </head>
 <body>
@@ -31,6 +38,10 @@
   <label>jitter buffer target <input id="jitter" type="number" min="0" max="1000" step="10"> ms</label>
   <button id="connect" hidden>Take over</button>
 </header>
+<section id="arm" hidden>
+  <div id="armState" role="status"></div>
+  <table><thead></thead><tbody></tbody></table>
+</section>
 <main id="grid"></main>
 <script>
 "use strict";
@@ -220,6 +231,40 @@ function replaced() {
 async function every(ms, task) {
   for (;;) { try { await task(); } catch (error) { console.debug(error); } await sleep(ms); }
 }
+
+function cell(tag, text) { return Object.assign(document.createElement(tag), { textContent: text }); }
+function row(tag, title, values) {
+  const line = document.createElement("tr");
+  line.append(cell("th", title), ...values.map(value => cell(tag, value)));
+  return line;
+}
+function renderArm({ status, state, age_ms, error }) {
+  const old = age_ms === null || age_ms > 1000;
+  const torque = status?.torque === "on", teleop = status?.teleop;
+  byId("arm").classList.toggle("bad", old || Boolean(status?.fault) || teleop?.phase === "fault");
+  const torqueLabel = cell("b", torque ? "TORQUE ON" : "torque off");
+  torqueLabel.classList.toggle("on", torque);
+  const items = [old ? cell("b", `NO ARM DATA ${error || ""}`) : torqueLabel,
+    cell("span", teleop ? `operator: ${teleop.phase}${teleop.reason ? ` (${teleop.reason})` : ""}` : "no operator connected"),
+    cell("span", `control loop ${num(status?.loop_hz, 0)} Hz`), cell("span", `reading age ${num(age_ms)} ms`)];
+  if (status?.fault) items.push(cell("b", `FAULT ${status.fault}`));
+  byId("armState").replaceChildren(...items);
+  if (!state) return;
+  const degrees = values => values.map(value => value === null ? "-" : num(value * 180 / Math.PI, 1));
+  document.querySelector("#arm thead").replaceChildren(row("th", "joint", state.joints));
+  document.querySelector("#arm tbody").replaceChildren(row("td", "position, deg", degrees(state.q)),
+    row("td", "velocity, deg/s", degrees(state.dq)), row("td", "torque, N·m", state.tau.map(value => num(value, 2))),
+    row("td", "temperature, °C", state.temp.map(value => num(value))));
+}
+// Only the operator's local dashboard serves /arm; the camera sender alone shows just the cameras.
+let hasArm = true;
+every(100, async () => {
+  if (!hasArm) return;
+  try { renderArm(await api("/arm")); byId("arm").hidden = false; } catch (error) {
+    if (error.status === 404 || error.status === 401) hasArm = false;
+    else if (!byId("arm").hidden) renderArm({ age_ms: null, error: error.message });
+  }
+});
 
 byId("connect").onclick = connect;
 byId("jitter").onchange = connect;

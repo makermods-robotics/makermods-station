@@ -265,6 +265,7 @@ export MM_HOST=<site>:8700 MM_TOKEN=...
 mm teleop test --leader star:/dev/cu.usbserial-110 --seconds 60   # link numbers; never moves the arm
 mm teleop drive --leader star:/dev/cu.usbserial-110               # hold Control+Option to move
 mm teleop park                                                    # back to where torque came on, then torque off
+mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token   # view only, at http://127.0.0.1:8720/
 ```
 
 - **The arm moves only while the deadman is held.** Releasing it, or 0.25 s without a command, holds
