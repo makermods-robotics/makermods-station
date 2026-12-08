@@ -8,7 +8,7 @@ from collections import deque
 
 RTX_SHARE = 0.10
 ENCODER_SHARE = 0.82
-PACKET_OVERHEAD = 62   # IPv4 20, UDP 8, RTP 12, extension 8, SRTP tag 10, H.264 fragment 2, padded up
+PACKET_OVERHEAD = 62   # IPv4 20, UDP 8, RTP 12, SRTP tag 10, H.264 fragment 2, and room for header extensions
 RTP_PAYLOAD = 1080
 
 

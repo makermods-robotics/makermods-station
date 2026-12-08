@@ -5,8 +5,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .rtp import PLAYOUT_DELAY_URI
-
 RTPMAP = re.compile(r"^a=rtpmap:(\d+) ([^/]+)/(\d+)")
 FMTP = re.compile(r"^a=fmtp:(\d+) (.+)$")
 CONSTRAINED_BASELINE = re.compile(r"^42[ec]0", re.IGNORECASE)
@@ -24,7 +22,6 @@ class Offer:
     mids: tuple[str, ...]
     h264_pt: int
     rtx_pt: int
-    playout_delay_id: int | None
 
 
 @dataclass(frozen=True)
@@ -70,15 +67,6 @@ def _payload_types(section: list[str]) -> tuple[int, int]:
     raise OfferError("offer has no constrained-baseline H.264 with retransmission")
 
 
-def _playout_delay_id(section: list[str]) -> int | None:
-    for line in section:
-        match = re.match(r"^a=extmap:(\d+) (\S+)$", line)
-        # Only ids up to 14 fit the one-byte extension header.
-        if match and match[2] == PLAYOUT_DELAY_URI and 1 <= int(match[1]) <= 14:
-            return int(match[1])
-    return None
-
-
 def parse_offer(text: str) -> Offer:
     lines = text.splitlines()
     starts = [i for i, line in enumerate(lines) if line.startswith("m=")]
@@ -89,13 +77,15 @@ def parse_offer(text: str) -> Offer:
     if algorithm.lower() != "sha-256":
         raise OfferError("offer must use a sha-256 fingerprint")
     h264_pt, rtx_pt = _payload_types(sections[0])
+    # The answer gives every camera the same payload types.
+    if any(_payload_types(section) != (h264_pt, rtx_pt) for section in sections[1:]):
+        raise OfferError("offer must use the same H.264 payload types in every video section")
     return Offer(ufrag=_value(lines, "a=ice-ufrag:"), password=_value(lines, "a=ice-pwd:"),
                  fingerprint=digest.strip().upper(), mids=tuple(_value(s, "a=mid:") for s in sections),
-                 h264_pt=h264_pt, rtx_pt=rtx_pt, playout_delay_id=_playout_delay_id(sections[0]))
+                 h264_pt=h264_pt, rtx_pt=rtx_pt)
 
 
-def build_answer(offer: Offer, transport: Transport, tracks: list[Track],
-                 immediate: bool) -> str:
+def build_answer(offer: Offer, transport: Transport, tracks: list[Track]) -> str:
     if len(offer.mids) != len(tracks):
         raise OfferError(f"offer has {len(offer.mids)} video sections for {len(tracks)} cameras")
     pt, rtx = offer.h264_pt, offer.rtx_pt
@@ -121,7 +111,6 @@ def build_answer(offer: Offer, transport: Transport, tracks: list[Track],
             f"a=rtcp-fb:{pt} ccm fir",
             f"a=rtpmap:{rtx} rtx/90000",
             f"a=fmtp:{rtx} apt={pt}",
-            *([f"a=extmap:{offer.playout_delay_id} {PLAYOUT_DELAY_URI}"] if immediate else []),
             f"a=msid:{track.name} {track.name}",
             f"a=ssrc-group:FID {track.ssrc} {track.rtx_ssrc}",
             f"a=ssrc:{track.ssrc} cname:{track.name}",

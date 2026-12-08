@@ -271,22 +271,29 @@ mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token \
 
 - **`drive` moves the arm only while the deadman is held.** Releasing it, or 0.25 s without a command, holds
   the measured pose. Torque stays on.
-- **After a gap** under 1 s it resumes by itself if the leader is still within 0.15 rad of the arm.
-  Otherwise release the deadman and press it again; the arm then syncs to the leader slowly.
+- **After a gap** under 1 s it moves again by itself. It follows at once if the leader is no further away than
+  the arm could have followed it during the gap (0.15 rad plus 1 rad/s times the gap); otherwise it syncs to the
+  leader slowly first. After a longer gap release the deadman and press it again; the arm then syncs slowly.
+  Presses are numbered, so a new press counts as one even when its release was lost on the way. After torque
+  comes on, the first press must follow a release.
 - **Torque comes on** only near the folded rest pose, with every joint inside its limits, nobody
   having moved the arm for 10 s, and `confirm_clear`. It goes off only through `park`.
 - **The dashboard has one button, or Space, to start and stop** all arms together. It also stops by itself when the page
-  loses the focus, closes or goes quiet, when a leader fails, or when an arm faults. **After a lost link of up to 15 s the
-  arms resume by themselves**, slowly, toward where the leaders are then: nobody may go near an arm that only looks idle. An arm without `,star:...`
-  is view only. Each arm needs its own `mm-teleop-host` on its own port.
-- **Pruner:** with `mm-teleop-host --pruner <serial port>`, the trigger of a leader whose arm has no gripper presses the
-  pruner (`R1`) and letting go releases it (`R0`). It works only while the arm is following, after the trigger was seen
-  released, and any hold, fault or lost link releases it. If the host is killed while pressed, nothing sends `R0`.
+  loses the focus, is hidden, closes or goes quiet, when a leader fails, or when an arm faults. An arm without
+  `,star:...` is view only. Each arm needs its own `mm-teleop-host` on its own port.
+- **A stall under 1 s is ridden out.** The arm holds after 0.25 s without a command and carries on by itself when
+  commands return; the other arm keeps moving. A longer stall pauses all arms: once the link has been steady for
+  0.5 s they sync slowly to where the leaders are then.
+  **This also happens after a lost link of up to 15 s**: nobody may go near an arm that only looks idle. If the
+  arms have not all moved together again 15 s after the first pause, control ends.
 - **Speed** is capped at 1 rad/s (57°/s) and 3 rad/s² (`--max-velocity`, `--max-acceleration`). The gripper follows at
   the arm's own limit, also during the sync.
 - **`--damping-lead`** commands ahead of the target to cancel the lag from motor damping (off by default).
 - A motor fault, a joint above 70 °C, lost encoders, or an arm that does not follow (0.35 rad for
-  0.3 s) holds until a new session.
+  0.3 s, counted across gaps it resumed from by itself, forgotten after 5 s of following well) holds
+  until a new session.
+- `park` and `/v1/status` list `unconfirmed_motors`: motors that did not confirm torque off. Cut their power if
+  they still hold.
 - SIGTERM with torque on makes the host hold and stay alive. If it is killed, joints 1-6 keep holding
   their last command and the gripper lets go: run `metal-arm rest --arm NAME`.
 
@@ -314,6 +321,24 @@ PYTHONPATH=src /usr/bin/python3 -m makermods_station.media --bind <tailnet addre
 Open `http://<address>:8710/#token=<token>`; media uses UDP 8711. `--full-rate` keeps 30 fps in low
 light (a darker image) and restores the camera's setting on exit. A camera that is unplugged is
 shown as such and returns by itself.
+
+The page asks the browser to hold each frame for 80 ms (`jitter buffer`, or `#jitter=<ms>` in the address)
+so that a lost packet can be sent again before its frame is due. 0 asks for the shortest delay. The table
+under each camera shows the delay the browser actually used and the age of the picture shown.
+
+`systemd/makermods-station-cameras.service` runs the sender as a user service and starts it again if it
+exits. Put its arguments in `~/makermods-station/cameras.env`:
+
+```bash
+MM_CAMERA_ARGS="--bind <tailnet address> --token-file /home/<user>/makermods-station/token --camera top=<usb path> --camera wrist=<usb path>"
+```
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp systemd/makermods-station-cameras.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now makermods-station-cameras
+```
 
 ## Development
 

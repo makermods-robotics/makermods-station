@@ -8,6 +8,7 @@ import pytest
 pytest.importorskip("metal_arm")
 from metal_arm.arm import ArmState
 
+from makermods_station.client import StationError
 from makermods_station.teleop import cockpit as cockpit_mod
 from makermods_station.teleop.cockpit import ArmSpec, Cockpit
 from makermods_station.teleop.dashboard import make_dashboard
@@ -202,6 +203,106 @@ def test_park_returns_both_arms_and_opens_new_sessions(ready):
     assert until(lambda: ready.phases() == ["disarmed"] * 2, 5.0)
 
 
+def test_a_park_that_fails_on_one_arm_still_parks_the_other(ready):
+    client = ready.sites[0].client
+    post = client._post
+
+    def unreachable(path, body=None):
+        if path == "/v1/stop":
+            raise StationError(0, "unreachable")
+        return post(path, body)
+
+    client._post = unreachable
+    ready.cockpit.park(True)
+    assert "left: unreachable" in ready.cockpit.message
+    assert ready.sites[1].arm.state is ArmState.CONNECTED and ready.sites[0].arm.state is ArmState.ENABLED
+
+
+def test_a_park_that_leaves_a_motor_unconfirmed_says_so(ready):
+    client = ready.sites[0].client
+    post = client._post
+    client._post = lambda path, body=None: {**post(path, body), **({"unconfirmed_motors": [3]} if path == "/v1/stop" else {})}
+    ready.cockpit.park(True)
+    assert "left" in ready.cockpit.message and "[3]" in ready.cockpit.message
+    assert all(s.arm.state is ArmState.CONNECTED for s in ready.sites)
+
+
+class Readings:
+    """A driver that reports what the test sets."""
+
+    def __init__(self, name):
+        self.spec, self.error, self.phase, self.silent, self.round_trip = ArmSpec(name, None, None), None, "held", 0.0, 0.05
+        self.held_since = self.refusing_since = None
+
+    def silent_s(self):
+        return self.silent
+
+    def leader_silent_s(self):
+        return 0.0
+
+    def hears_commands(self):
+        return True
+
+    def acknowledged(self, seq):
+        return True
+
+    def sent(self):
+        return 0
+
+    def round_trip_s(self):
+        return self.round_trip
+
+
+def watched(*drivers):
+    now = [0.0]
+    cockpit = Cockpit([], clock=lambda: now[0])
+    cockpit.done.set()
+    cockpit.drivers = list(drivers)
+
+    def run(seconds, *phases):
+        for _ in range(round(seconds / cockpit_mod.WATCH_S)):
+            now[0] += cockpit_mod.WATCH_S
+            for d, phase in zip(drivers, phases):
+                d.phase = phase
+            cockpit.seen("page")
+            cockpit._check()
+
+    cockpit.start("page", 1)
+    return cockpit, now, run
+
+
+def test_no_resume_over_a_link_too_slow_for_a_press_to_be_accepted():
+    left, right = Readings("left"), Readings("right")
+    cockpit, _, run = watched(left, right)
+    run(0.5, "following", "following")
+    left.silent = 2.0
+    run(0.1, "held", "held")
+    left.silent, left.round_trip, paused = 0.0, 0.6, cockpit.paused_at
+    for _ in range(40):
+        run(cockpit_mod.WATCH_S, "held", "held")
+        assert cockpit.engaged and cockpit.paused_at == paused
+    left.round_trip = 0.1
+    run(1.0, "held", "held")
+    assert cockpit.paused_at is None
+
+
+def test_arms_that_never_move_together_again_end_control_when_the_outage_has_lasted_too_long():
+    left, right = Readings("left"), Readings("right")
+    cockpit, now, run = watched(left, right)
+    run(0.5, "following", "following")
+    left.silent = 2.0
+    run(0.1, "held", "held")
+    paused = now[0]
+    assert cockpit.paused_at is not None
+    left.silent = 0.0
+    run(1.0, "held", "held")
+    assert cockpit.engaged and cockpit.paused_at is None
+    while cockpit.engaged and now[0] < paused + 60.0:
+        run(0.1, "following", "held")
+        run(0.1, "held", "following")
+    assert "has not held" in cockpit.message and now[0] - paused == pytest.approx(cockpit_mod.MAX_OUTAGE_S, abs=0.5)
+
+
 def test_a_driven_arm_shows_its_udp_readings_and_torque():
     site = Site()
     server = make_dashboard([ArmSpec("left", site.client, Leader)], "http://127.0.0.1:9", "t", 0)
@@ -222,3 +323,95 @@ def test_a_driven_arm_shows_its_udp_readings_and_torque():
         server.shutdown()
         server.server_close()
         site.close()
+
+
+def test_a_short_stall_is_ridden_out_without_pausing_either_arm(ready):
+    ready.start()
+    ready.follow()
+    healthy = ready.cockpit.drivers[1].op
+    send, pressed = healthy._send, []
+    healthy._send = lambda c: (pressed.append(c.deadman), send(c))
+    restore = cut_link(ready.cockpit.drivers[0].op)
+    assert keep_page_alive(ready, 1.0, lambda: ready.sites[0].host.session.follower.phase == "held")
+    keep_page_alive(ready, 0.2)
+    restore()
+    assert keep_page_alive(ready, 1.0, lambda: ready.phases() == ["following"] * 2)
+    assert ready.cockpit.paused_at is None and ready.cockpit.message == ""
+    assert len(pressed) > 20 and all(pressed)
+
+
+def test_a_leader_that_moved_far_during_a_short_stall_gets_a_slow_sync_without_a_pause(ready):
+    ready.start()
+    ready.follow()
+    restore = cut_link(ready.cockpit.drivers[0].op)
+    assert keep_page_alive(ready, 1.0, lambda: ready.sites[0].host.session.follower.phase == "held")
+    ready.leaders["left"].q[0] = 1.6
+    restore()
+    assert keep_page_alive(ready, 1.0, lambda: ready.sites[0].host.session.follower.phase == "syncing")
+    assert keep_page_alive(ready, 8.0, lambda: abs(ready.sites[0].sim.positions[0] - 1.6) < 0.03)
+    assert ready.phases() == ["following"] * 2 and ready.cockpit.paused_at is None and ready.cockpit.message == ""
+
+
+def test_no_resume_while_one_arm_only_sends_telemetry_back(ready):
+    ready.start()
+    ready.follow()
+    op = ready.cockpit.drivers[0].op
+    send, op._send = op._send, lambda c: None
+    assert keep_page_alive(ready, 3.0, lambda: ready.cockpit.paused_at is not None)
+    keep_page_alive(ready, 1.5)
+    assert ready.cockpit.paused_at is not None and ready.phases() == ["held"] * 2
+    op._send = send
+    assert keep_page_alive(ready, 3.0, lambda: ready.phases() == ["following"] * 2)
+
+
+def test_an_arm_that_does_not_start_again_after_a_resume_pauses_again_instead_of_stopping(ready):
+    ready.start()
+    ready.follow()
+    op = ready.cockpit.drivers[0].op
+    send, op._send = op._send, lambda c: None
+    assert keep_page_alive(ready, 3.0, lambda: ready.cockpit.paused_at is not None)
+    first = ready.cockpit.paused_at
+    op._send = lambda c: None if c.deadman else send(c)
+    assert keep_page_alive(ready, 5.0, lambda: ready.cockpit.paused_at not in (None, first))
+    assert ready.cockpit.engaged and "did not start again" in ready.cockpit.message
+    op._send = send
+    assert keep_page_alive(ready, 5.0, lambda: ready.phases() == ["following"] * 2 and ready.cockpit.outage_since is None)
+
+
+def test_no_resume_when_commands_stop_arriving_after_one_release(ready):
+    ready.start()
+    ready.follow()
+    driver = ready.cockpit.drivers[0]
+    send, driver.op._send = driver.op._send, lambda c: None
+    assert keep_page_alive(ready, 3.0, lambda: ready.cockpit.paused_at is not None)
+    driver.op._send = send
+    assert keep_page_alive(ready, 1.0, lambda: driver.acknowledged(ready.cockpit.sent_at_pause[driver.spec.name]))
+    driver.op._send = lambda c: None
+    keep_page_alive(ready, 1.5)
+    assert ready.cockpit.paused_at is not None and ready.phases() == ["held"] * 2
+
+
+def test_a_failing_check_stops_control_and_the_watch_carries_on(ready):
+    ready.start()
+    ready.follow()
+    ready.cockpit._judge = lambda: 1 / 0
+    assert keep_page_alive(ready, 3.0, lambda: not ready.cockpit.engaged)
+    assert "check failed" in ready.cockpit.message
+    del ready.cockpit._judge
+    assert until(lambda: ready.phases() == ["held"] * 2)
+    ready.start()
+    ready.follow()
+    assert until(lambda: not ready.cockpit.engaged, 5.0)
+    assert "went quiet" in ready.cockpit.message
+
+
+def test_a_leader_that_stops_answering_ends_control_and_refuses_a_new_start(ready):
+    ready.start()
+    ready.follow()
+    ready.leaders["left"].read = lambda: None
+    assert keep_page_alive(ready, 2.0, lambda: not ready.cockpit.engaged)
+    assert "leader is not answering" in ready.cockpit.message
+    assert until(lambda: ready.phases() == ["held"] * 2)
+    ready.cockpit.message = ""
+    ready.start()
+    assert not ready.cockpit.engaged and "leader is not answering" in ready.cockpit.message

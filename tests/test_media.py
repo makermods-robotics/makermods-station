@@ -8,7 +8,6 @@ from makermods_station.media.auth import is_authorized, load_token
 from makermods_station.media.bitrate import (RTX_SHARE, BitrateController, SendBudget, per_camera_limit, wire_bits)
 from makermods_station.media.devices import EXPOSURE_DYNAMIC_FRAMERATE, ExposureGuard, capture_node
 from makermods_station.media.options import bind_address, camera_spec, parse_args
-from makermods_station.media.rtp import PLAYOUT_DELAY_URI, with_zero_playout_delay
 from makermods_station.media.sdp import OfferError, Track, Transport, build_answer, parse_offer
 
 REQUIRED = ["--bind", "100.64.0.1", "--token-file", "token", "--camera", "top=1-2.2.3"]
@@ -162,7 +161,6 @@ a=ice-ufrag:abcd
 a=ice-pwd:secretsecretsecretsecret
 a=fingerprint:sha-256 aa:bb
 a=mid:{mid}
-a=extmap:5 {PLAYOUT_DELAY_URI}
 a=rtpmap:96 VP8/90000
 a=rtpmap:97 rtx/90000
 a=fmtp:97 apt=96
@@ -178,7 +176,7 @@ a=fmtp:109 apt=108
 
 def test_offer_selects_constrained_baseline_mode_1():
     parsed = parse_offer(offer())
-    assert (parsed.h264_pt, parsed.rtx_pt, parsed.playout_delay_id) == (108, 109, 5)
+    assert (parsed.h264_pt, parsed.rtx_pt) == (108, 109)
     assert parsed.mids == ("0", "1")
     assert parsed.fingerprint == "AA:BB"
 
@@ -186,13 +184,18 @@ def test_offer_selects_constrained_baseline_mode_1():
 def test_answer_has_one_section_per_camera():
     tracks = [Track("top", 11, 12), Track("wrist", 21, 22)]
     transport = Transport("100.64.0.1", 8711, "uf", "pw", "CC:DD")
-    answer = build_answer(parse_offer(offer()), transport, tracks, immediate=True)
+    answer = build_answer(parse_offer(offer()), transport, tracks)
     assert answer.count("m=video 8711 UDP/TLS/RTP/SAVPF 108 109") == 2
     assert "a=ssrc-group:FID 21 22" in answer
-    assert answer.count(PLAYOUT_DELAY_URI) == 2
-    assert PLAYOUT_DELAY_URI not in build_answer(parse_offer(offer()), transport, tracks, immediate=False)
+    assert "extmap" not in answer
     with pytest.raises(OfferError):
-        build_answer(parse_offer(offer(1)), transport, tracks, immediate=True)
+        build_answer(parse_offer(offer(1)), transport, tracks)
+
+
+def test_cameras_must_share_their_payload_types():
+    first, second = offer().split("m=video")[1:]
+    with pytest.raises(OfferError):
+        parse_offer("v=0\r\nm=video" + first + "m=video" + second.replace("108", "118").replace("109", "119"))
 
 
 @pytest.mark.parametrize("text", ["", "v=0", "m=audio 9 x 0", offer().replace("H264", "VP9")])
@@ -251,14 +254,3 @@ def test_rtcp_feedback():
 @pytest.mark.parametrize("packet", [b"", b"\x81\xc9\x00\xff" + bytes(8), bytes(40)])
 def test_malformed_rtcp_is_ignored(packet):
     assert rtcp.parse_feedback(packet, 0.0) == rtcp.Feedback()
-
-
-def test_playout_delay_extension_keeps_the_payload():
-    header = bytes((0x80, 0xE0)) + bytes(10)
-    packet = with_zero_playout_delay(header + b"payload", 5)
-    assert packet[0] == 0x90
-    assert packet[1:12] == header[1:]
-    assert packet[12:20] == bytes((0xBE, 0xDE, 0, 1, 0x52, 0, 0, 0))
-    assert packet[20:] == b"payload"
-    with pytest.raises(ValueError):
-        with_zero_playout_delay(packet, 5)

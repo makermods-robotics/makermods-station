@@ -57,23 +57,27 @@
 <script>
 "use strict";
 const STALE_MS = 250;
+// Long enough for a lost packet to be asked for again and arrive before its frame is due, at the round trips measured
+// over a satellite uplink (50 to 75 ms).
+const DEFAULT_JITTER_MS = 80;
 const byId = id => document.getElementById(id);
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 const fragment = new URLSearchParams(location.hash.slice(1));
 if (fragment.get("token")) sessionStorage.setItem("token", fragment.get("token"));
 const token = sessionStorage.getItem("token") || "";
 history.replaceState(null, "", location.pathname);
-byId("jitter").value = fragment.get("jitter") ?? "0";
+byId("jitter").value = fragment.get("jitter") ?? String(DEFAULT_JITTER_MS);
 
 const pageId = Array.from(crypto.getRandomValues(new Uint32Array(3))).join("-");
 let connection = null, session = null, attempt = 0, feeds = [], link = {}, server = null;
 let clock = null;
 const clockSamples = [];
 
-async function api(path, body) {
+// `owner: false` leaves out the header that keeps control alive on the dashboard server.
+async function api(path, body, { timeout = 8000, owner = true } = {}) {
   const response = await fetch(path, {
-    method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${token}`, "X-Page": pageId },
-    body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+    method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${token}`, ...(owner && { "X-Page": pageId }) },
+    body: body && JSON.stringify(body), signal: AbortSignal.timeout(timeout) });
   const value = await response.json();
   if (!response.ok) throw Object.assign(new Error(value.error), { status: response.status });
   return value;
@@ -184,7 +188,7 @@ class Feed {
   }
 }
 
-// At 0 the sender marks frames to be shown on arrival; above 0 the browser smooths them, which adds delay.
+// The browser holds each frame at least this long. 0 asks for its shortest delay, which shows every lost packet.
 const jitterTarget = () => Math.min(1000, Math.max(0, Number(byId("jitter").value) || 0));
 const num = (value, digits = 0) => Number.isFinite(value) ? value.toFixed(digits) : "-";
 const median = values => values.length ? values.sort((a, b) => a - b)[values.length >> 1] : null;
@@ -205,7 +209,7 @@ async function connect() {
       connection = peer;
       const transceivers = feeds.map(() => peer.addTransceiver("video", { direction: "recvonly" }));
       await peer.setLocalDescription(await peer.createOffer());
-      const answer = await api("/api/offer", { sdp: peer.localDescription.sdp, immediate: jitterTarget() === 0 });
+      const answer = await api("/api/offer", { sdp: peer.localDescription.sdp });
       if (current !== attempt) return peer.close();
       session = answer.session;
       await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
@@ -266,19 +270,16 @@ function panel(name) {
 function renderArm({ name, status, state, age_ms, error }, leader) {
   const box = panel(name), old = age_ms === null || age_ms > 1000;
   const torque = status?.torque === "on", teleop = status?.teleop;
-  box.classList.toggle("bad", old || Boolean(status?.fault) || teleop?.phase === "fault");
+  const unconfirmed = status?.unconfirmed_motors ?? [];
+  box.classList.toggle("bad", old || Boolean(status?.fault) || teleop?.phase === "fault" || unconfirmed.length > 0);
   const torqueLabel = cell("b", torque ? "TORQUE ON" : "torque off");
   torqueLabel.classList.toggle("on", torque);
   const items = [cell("b", name), old ? cell("b", `NO ARM DATA ${error || ""}`) : torqueLabel,
     cell("span", teleop ? `${teleop.phase}${teleop.reason ? ` (${teleop.reason})` : ""}` : "no operator connected"),
     cell("span", `control loop ${num(status?.loop_hz, 0)} Hz`), cell("span", `reading age ${num(age_ms)} ms`)];
   if (leader) items.push(cell("span", leader.error ? `leader: ${leader.error}` : "leader connected"));
-  if (leader?.trigger_deg !== undefined) items.push(cell("span", `trigger ${leader.trigger_deg}° ${leader.trigger ? "PULLED" : "released"}`));
-  if (status?.pruner) {
-    const pruner = cell("b", !status.pruner.connected ? "PRUNER NOT CONNECTED" : status.pruner.pressed ? "PRUNER PRESSED" : "pruner released");
-    pruner.classList.toggle("on", status.pruner.pressed); items.push(pruner);
-  }
   if (status?.fault) items.push(cell("b", `FAULT ${status.fault}`));
+  if (unconfirmed.length) items.push(cell("b", `MOTORS ${unconfirmed.join(", ")} DID NOT CONFIRM TORQUE OFF`));
   box.querySelector(".armState").replaceChildren(...items);
   if (!state) return;
   const degrees = values => values.map(value => value === null ? "-" : num(value * 180 / Math.PI, 1));
@@ -300,35 +301,54 @@ every(1000, async () => {
 
 // `live` is what the operator last asked for, so a second press always stops even before the server has answered.
 let live = false, pending = 0, number = 0, view = null;
+// The reason for a stop that the server has not answered. Until it does, the stop is sent again, nothing can start,
+// and the polls stop keeping control alive, so the server ends it by itself if no stop ever arrives.
+let stopOwed = null, owedSince = 0, stopping = 0;
 async function control(action, extra = {}) {
-  pending += 1;
+  const isStop = action === "stop";
+  pending += 1; stopping += isStop;
   const mine = ++number;
   try {
-    const value = await api(`/control/${action}`, { page: pageId, number: mine, ...extra });
+    const value = await api(`/control/${action}`, { page: pageId, number: mine, ...extra }, { timeout: isStop ? 1000 : 8000 });
+    // Starts are held back while a stop is owed, so the server has seen no start after this stop. The answer to a
+    // stop from before the one owed now says nothing about it.
+    if (isStop && mine > owedSince) stopOwed = null;
     if (mine === number) render(value);
   }
-  catch (error) { live = false; byId("message").textContent = `no answer: ${error.message}`; }
-  finally { pending -= 1; }
+  catch (error) {
+    live = false;
+    if (isStop && view) renderControl();
+    else byId("message").textContent = `no answer: ${error.message}`;
+  }
+  finally { pending -= 1; stopping -= isStop; }
 }
 function toggle() {
-  if (byId("confirm").open || !view?.control.available) return;
-  live = !live;
-  control(live ? "start" : "stop");
+  if (byId("confirm").open || !view?.control.available || stopOwed) return;
+  if (live) return stop("stopped");
+  live = true;
+  control("start");
   renderControl();
 }
+function stop(reason) {
+  live = false; stopOwed = reason; owedSince = number;
+  control("stop", { reason });
+  renderControl();
+}
+every(250, () => { if (stopOwed && !stopping) control("stop", { reason: stopOwed }); });
 function renderControl() {
   const c = view.control, torque = view.arms.some(arm => arm.status?.torque === "on");
   const held = Object.values(c.arms).every(arm => arm.phase === "held" && !arm.error);
   byId("control").hidden = !c.available;
-  byId("control").classList.toggle("live", live);
-  byId("toggle").disabled = !live && !held;
-  byId("toggle").textContent = live ? "STOP CONTROL (Space)" : held ? "START CONTROL (Space)" : torque ? "not ready" : "torque is off";
+  byId("control").classList.toggle("live", live || Boolean(stopOwed));
+  byId("toggle").disabled = Boolean(stopOwed) || (!live && (!held || c.busy));
+  byId("toggle").textContent = stopOwed ? "STOPPING" : live ? "STOP CONTROL (Space)" : held ? "START CONTROL (Space)" : torque ? "not ready" : "torque is off";
   byId("torque").disabled = live || c.busy || held; byId("park").disabled = c.busy || !torque;
-  byId("message").textContent = live && !c.paused ? "CONTROLLING: the arms follow the leaders" : c.message;
+  byId("message").textContent = stopOwed ? "STOPPING: the dashboard server has not confirmed it, the arms may still move"
+    : live && !c.paused ? "CONTROLLING: the arms follow the leaders" : c.message;
 }
 function render(value) {
   view = value;
-  live = value.control.engaged;
+  live = value.control.engaged && !stopOwed;
   value.arms.forEach(arm => renderArm(arm, value.control.arms[arm.name]));
   renderControl();
 }
@@ -349,7 +369,9 @@ for (const type of ["keydown", "keyup"]) addEventListener(type, event => {
   if (type === "keydown" && !event.repeat) toggle();
 }, { capture: true });
 // Space only reaches this page while it has the focus, so control ends when the focus goes elsewhere.
-addEventListener("blur", () => { if (live) { live = false; control("stop", { reason: "the dashboard lost focus" }); renderControl(); } });
+function leave(reason) { if (live || view?.control.engaged) stop(reason); }
+addEventListener("blur", () => leave("the dashboard lost focus"));
+document.addEventListener("visibilitychange", () => { if (document.hidden) leave("the dashboard was hidden"); });
 
 // Only the operator's local dashboard serves /arm; the camera sender alone shows just the cameras.
 let hasArm = true;
@@ -357,9 +379,9 @@ every(100, async () => {
   if (!hasArm) return;
   const asked = number;
   try {
-    const value = await api("/arm");
+    const value = await api("/arm", null, { timeout: 2000, owner: !stopOwed });
     // A reply from before the latest press would show the state that press has just changed.
-    if (asked === number && !pending) render(value);
+    if (asked === number && pending === stopping) render(value);
   } catch (error) {
     if (error.status === 404 || error.status === 401) hasArm = false;
     else if (view) { live = false; byId("message").textContent = `no dashboard server: ${error.message}`; byId("toggle").disabled = true; }
@@ -367,7 +389,7 @@ every(100, async () => {
 });
 
 byId("connect").onclick = connect;
-byId("jitter").onchange = connect;
+byId("jitter").onchange = () => feeds.forEach(feed => feed.applyJitter());
 every(2000, syncClock);
 every(1000, async () => {
   await Promise.all(feeds.map(feed => feed.measure()));

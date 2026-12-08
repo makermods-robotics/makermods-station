@@ -20,10 +20,10 @@ TOKEN = "t" * 32
 
 class Leader:
     def __init__(self, joints):
-        self.q = [0.0] * len(joints)
+        self.q, self.silent = [0.0] * len(joints), False
 
     def read(self):
-        return list(self.q)
+        return None if self.silent else list(self.q)
 
     def close(self):
         pass
@@ -85,7 +85,7 @@ class Driver:
     def enable(self):
         self.op.client._post("/v1/teleop/enable", {"session": self.op.session, "confirm_clear": True})
         follower = self.op_host.session.follower
-        assert until(lambda: follower.accepted > 0)
+        assert until(lambda: not follower._needs_release)
 
     def phase(self, name):
         return until(lambda: self.op.latest.phase == name)
@@ -152,7 +152,7 @@ def test_drive_release_lose_the_operator_and_park(site):
     with pytest.raises(StationError) as e:
         site.client._post("/v1/stop")
     assert e.value.status == 422
-    assert site.client._post("/v1/stop", {"confirm_clear": True}) == {"torque": "off"}
+    assert site.client._post("/v1/stop", {"confirm_clear": True}) == {"torque": "off", "unconfirmed_motors": []}
     assert math.degrees(abs(site.sim.positions[0])) < 3
 
 
@@ -194,3 +194,154 @@ def test_enable_is_refused_while_someone_moves_the_arm(site, monkeypatch):
     with pytest.raises(StationError, match="moved by hand"):
         site.client._post("/v1/teleop/enable", {"session": d.op.session, "confirm_clear": True})
     assert site.arm.state is ArmState.CONNECTED
+
+
+def test_what_was_sent_before_torque_cannot_move_the_arm_while_it_comes_on(site):
+    session = site.client._post("/v1/teleop/sessions")
+    time.sleep(0.3)
+    old = site.host.session.follower
+    enable, acted = site.arm.enable, []
+
+    def enable_then_tick(**kwargs):
+        enable(**kwargs)
+        old._deadman, old._press_pending, old._needs_release = True, True, False
+        old._goal, old._accepted_at = [0.2] * len(site.host.joints), site.host.clock()
+        site.host._control()
+        acted.append(old.phase)
+
+    site.arm.enable = enable_then_tick
+    site.client._post("/v1/teleop/enable", {"session": session["session"], "confirm_clear": True})
+    assert acted == ["held"] and site.host.session.follower is not old
+    assert site.host.session.follower.phase == "held"
+
+
+def test_a_press_made_before_torque_came_on_never_moves_the_arm(site):
+    d = Driver(site)
+    d.start()
+    time.sleep(0.3)
+    d.op.source.q[0] = 0.3
+    send, delayed = d.op._send, []
+
+    def hold_back(c):
+        d.op.sent += 1
+        delayed.append(c)
+
+    d.op._send = hold_back
+    assert until(lambda: len(delayed) > 5)
+    d.pressed = True
+    assert until(lambda: delayed[-1].deadman)
+    d.op.client._post("/v1/teleop/enable", {"session": d.op.session, "confirm_clear": True})
+    d.op._send = lambda c: None
+    d.op.sent -= len(delayed)
+    for c in delayed:
+        send(c)
+    follower = site.host.session.follower
+    assert until(lambda: follower.refused.get("stale_echo", 0) > 0)
+    d.op._send = send
+    accepted = follower.accepted
+    assert until(lambda: follower.accepted > accepted + 30)
+    assert follower.phase == "held" and site.sim.positions[0] == pytest.approx(0.0, abs=0.01)
+    d.pressed = False
+    assert until(lambda: not follower._needs_release)
+    d.pressed = True
+    assert until(lambda: site.sim.positions[0] > 0.05)
+
+
+def test_a_park_that_arrives_while_torque_comes_on_waits_and_then_parks(site):
+    d = Driver(site)
+    d.start()
+    time.sleep(0.3)
+    enable, entered, go, answers = site.arm.enable, threading.Event(), threading.Event(), []
+
+    def slow(**kwargs):
+        entered.set()
+        go.wait(10.0)
+        return enable(**kwargs)
+
+    site.arm.enable = slow
+    threading.Thread(target=d.enable, daemon=True).start()
+    assert entered.wait(5.0)
+    stop, asked = site.host.stop, threading.Event()
+
+    def seen(confirm_clear):
+        asked.set()
+        return stop(confirm_clear)
+
+    site.host.stop = seen
+    park = threading.Thread(target=lambda: answers.append(site.client._post("/v1/stop", {"confirm_clear": True})), daemon=True)
+    park.start()
+    assert asked.wait(5.0)
+    time.sleep(0.2)
+    assert not answers
+    go.set()
+    park.join(60.0)
+    assert answers and answers[0]["torque"] == "off" and site.arm.state is ArmState.CONNECTED
+
+
+def test_the_session_that_asked_for_torque_cannot_be_closed_while_it_comes_on(site):
+    d = Driver(site)
+    d.start()
+    time.sleep(0.3)
+    enable, entered, go = site.arm.enable, threading.Event(), threading.Event()
+
+    def slow(**kwargs):
+        entered.set()
+        go.wait(10.0)
+        return enable(**kwargs)
+
+    site.arm.enable = slow
+    asking = threading.Thread(target=d.enable, daemon=True)
+    asking.start()
+    assert entered.wait(5.0)
+    with pytest.raises(StationError):
+        site.client._request("DELETE", f"/v1/teleop/sessions/{d.op.session}")
+    go.set()
+    asking.join(30.0)
+    assert site.host.torque_on and site.host.session is not None
+
+
+def test_a_release_and_a_new_press_while_the_leader_gave_no_reading_start_with_a_slow_sync(site):
+    d = Driver(site)
+    d.start()
+    time.sleep(0.3)
+    d.enable()
+    d.pressed = True
+    assert d.phase("following")
+    d.op.source.silent = True
+    d.pressed = False
+    time.sleep(0.15)
+    d.pressed = True
+    time.sleep(0.2)
+    d.op.source.q[0] = 0.3
+    d.op.source.silent = False
+    seen = set()
+    assert until(lambda: seen.add(d.op.latest.phase) or abs(site.sim.positions[0] - 0.3) < 0.02)
+    assert "syncing" in seen
+
+
+def test_told_to_exit_with_torque_on_the_host_holds_and_stays(site):
+    d = Driver(site)
+    d.start()
+    time.sleep(0.3)
+    d.enable()
+    d.pressed = True
+    assert d.phase("following")
+    site.host.exit_asked = True
+    assert d.phase("fault")
+    assert not site.host.done.is_set() and site.arm.state is ArmState.ENABLED
+    site.client._post("/v1/stop", {"confirm_clear": True})
+    site.host.exit_asked = True
+    assert until(site.host.done.is_set)
+
+
+def test_motors_that_did_not_confirm_torque_off_are_reported(site):
+    site.arm.unconfirmed_disable = [3]
+    assert site.client.status()["unconfirmed_motors"] == [3]
+    assert site.client._post("/v1/stop", {"confirm_clear": True}) == {"torque": "off", "unconfirmed_motors": [3]}
+
+
+def test_a_motor_that_reports_torque_while_the_arm_counts_as_off_is_reported(site):
+    assert site.client.status()["unconfirmed_motors"] == []
+    site.sim.motors["elbow_flex"].enabled = True
+    assert until(lambda: len(site.client.status()["unconfirmed_motors"]) == 1)
+    site.sim.motors["elbow_flex"].enabled = False

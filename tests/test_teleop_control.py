@@ -21,9 +21,9 @@ class Bench:
         self.now, self.seq, self.holds = 100.0, 0, 0
         self.blocked = False
 
-    def send(self, q, deadman=True, echo=0.05):
+    def send(self, q, deadman=True, echo=0.05, press=0):
         self.seq += 1
-        return self.f.receive(Command(self.seq, 0, deadman, 1, tuple(q)), self.now, echo)
+        return self.f.receive(Command(self.seq, 0, deadman, 1, tuple(q), press), self.now, echo)
 
     def tick(self):
         self.now += DT
@@ -33,11 +33,11 @@ class Bench:
             self.q = list(a.target)
         return a
 
-    def run(self, seconds, q=None, deadman=True, echo=0.05):
+    def run(self, seconds, q=None, deadman=True, echo=0.05, press=0):
         peak = 0.0
         for _ in range(round(seconds / DT)):
             if q is not None:
-                self.send(q, deadman, echo)
+                self.send(q, deadman, echo, press)
             before = list(self.q)
             self.tick()
             peak = max(peak, *(abs(a - b) / DT for a, b in zip(self.q, before)))
@@ -84,8 +84,26 @@ def test_short_gap_resumes_when_the_leader_stayed_close():
     assert b.f.phase == "following"
 
 
-@pytest.mark.parametrize("gap, target", [(0.5, 0.5), (1.5, 0.0), (3.0, 0.5)])
-def test_a_long_gap_or_a_moved_leader_needs_release_and_press(gap, target):
+def test_after_a_short_gap_the_arm_catches_up_with_a_leader_it_could_have_followed():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.run(0.5)
+    assert L.sync_velocity < b.run(1.0, [0.5, 0.0]) <= L.max_velocity + 1e-9
+    assert b.f.phase == "following" and b.q[0] == pytest.approx(0.5, abs=0.02)
+
+
+def test_after_a_short_gap_a_leader_that_moved_faster_than_the_arm_may_is_reached_slowly():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.run(0.5)
+    assert 0.0 < b.run(1.0, [1.5, 0.0]) <= L.sync_velocity + 1e-9
+    assert b.f.phase == "syncing"
+    b.run(6.0, [1.5, 0.0])
+    assert b.f.phase == "following" and b.q[0] == pytest.approx(1.5, abs=1e-3)
+
+
+@pytest.mark.parametrize("gap, target", [(1.5, 0.0), (3.0, 0.5)])
+def test_a_long_gap_needs_release_and_press(gap, target):
     b = Bench()
     b.engage([0.0, 0.0])
     b.run(gap)
@@ -93,6 +111,53 @@ def test_a_long_gap_or_a_moved_leader_needs_release_and_press(gap, target):
     b.run(0.1, [target, 0.0], deadman=False)
     assert 0.0 <= b.run(0.5, [target, 0.0]) <= L.sync_velocity + 1e-9
     assert b.f.phase in ("syncing", "following")
+
+
+def test_a_new_press_whose_release_was_lost_in_the_gap_starts_with_a_slow_sync():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.run(0.5)
+    assert b.f.phase == "held"
+    assert 0.0 < b.run(1.0, [0.5, 0.0], press=1) <= L.sync_velocity + 1e-9
+    assert b.f.phase == "syncing"
+
+
+def test_a_new_press_ends_a_long_gap_without_its_release_arriving():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.run(1.5)
+    assert b.run(0.5, [0.5, 0.0]) == 0.0
+    assert 0.0 < b.run(0.5, [0.5, 0.0], press=1) <= L.sync_velocity + 1e-9
+
+
+def test_the_first_press_needs_a_release_made_on_a_state_of_this_follower():
+    b = Bench()
+    assert b.send([0.5, 0.0], deadman=False, echo=None)
+    assert b.run(0.5, [0.5, 0.0]) == 0.0 and b.f.phase == "held"
+    b.run(0.1, [0.5, 0.0], deadman=False)
+    b.run(0.2, [0.5, 0.0], press=1)
+    assert b.f.phase == "syncing"
+
+
+def test_the_catch_up_reach_does_not_grow_while_the_tick_is_late():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.now += 0.99
+    b.send([1.3, 0.0])
+    b.now += 0.2
+    b.send([1.3, 0.0])
+    b.tick()
+    assert b.f.phase == "syncing"
+
+
+def test_a_press_that_waited_through_a_long_gap_for_its_first_tick_does_not_start():
+    b = Bench()
+    b.run(0.1, [0.5, 0.0], deadman=False)
+    b.send([0.5, 0.0])
+    b.now += 1.2
+    b.send([0.5, 0.0])
+    b.tick()
+    assert b.f.phase == "held" and b.run(0.5, [0.5, 0.0]) == 0.0
 
 
 def test_a_paused_site_notices_the_gap_before_the_packet_that_ends_it():
@@ -104,13 +169,25 @@ def test_a_paused_site_notices_the_gap_before_the_packet_that_ends_it():
     assert b.run(0.5, [0.5, 0.0]) == 0.0 and b.f.phase == "held"
 
 
-def test_a_gap_during_sync_never_resumes_by_itself():
+def test_a_short_gap_during_sync_carries_on_with_the_sync():
     b = Bench()
     b.run(0.1, [1.0, 0.0], deadman=False)
     b.run(0.3, [1.0, 0.0])
     assert b.f.phase == "syncing"
     b.run(0.4)
-    assert b.run(0.5, [b.q[0], 0.0]) == 0.0 and b.f.phase == "held"
+    assert b.f.phase == "held"
+    b.send([b.q[0] + 0.1, 0.0])
+    b.tick()
+    assert b.f.phase == "syncing"
+    assert 0.0 < b.run(0.2, [1.0, 0.0]) <= L.sync_velocity + 1e-9
+
+
+def test_a_long_gap_during_sync_needs_release_and_press():
+    b = Bench()
+    b.run(0.1, [1.0, 0.0], deadman=False)
+    b.run(0.3, [1.0, 0.0])
+    b.run(1.5)
+    assert b.run(0.5, [1.0, 0.0]) == 0.0 and b.f.phase == "held"
 
 
 def test_old_duplicate_stale_and_malformed_commands_are_refused():
@@ -143,6 +220,63 @@ def test_a_blocked_arm_faults_and_stays_faulted():
     assert b.run(1.0, [1.0, 0.0]) == 0.0
 
 
+def test_stalls_do_not_keep_a_blocked_arm_from_faulting():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.blocked = True
+    for _ in range(12):
+        b.run(0.4, [0.42, 0.0])
+        b.run(0.28)
+    assert b.f.phase == "fault"
+
+
+def test_another_joint_that_moves_does_not_excuse_the_blocked_one():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    held, tick = 0.0, b.tick
+
+    def tick_with_one_joint_blocked():
+        action = tick()
+        b.q[0] = held
+        return action
+
+    b.tick = tick_with_one_joint_blocked
+    for cycle in range(12):
+        b.run(0.4, [0.42, 0.3 * (cycle % 2)])
+        b.run(0.28)
+    assert b.f.phase == "fault"
+
+
+def test_a_resume_must_come_soon_after_the_gap_even_when_the_tick_is_late():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.run(0.3)
+    assert b.f.phase == "held"
+    b.now += 0.5
+    b.send([0.1, 0.0])
+    b.now += 0.7
+    b.send([0.1, 0.0])
+    b.tick()
+    assert b.run(0.5, [0.1, 0.0]) == 0.0 and b.f.phase == "held"
+
+
+def test_tracking_error_from_long_ago_is_forgotten_while_the_arm_follows_well():
+    b = Bench()
+    b.engage([0.0, 0.0])
+    b.blocked = True
+    b.run(0.7, [0.5, 0.0])
+    b.blocked = False
+    b.run(L.tracking_forget_s + 1.0, [0.05, 0.0])
+    b.blocked = True
+    b.run(0.7, [0.55, 0.0])
+    assert b.f.phase == "following"
+
+
+def test_a_hold_that_would_come_after_the_long_gap_rule_is_refused():
+    with pytest.raises(ValueError):
+        Limits(hold_after_s=2.0)
+
+
 def test_lost_encoders_fault():
     b = Bench()
     b.engage([0.0, 0.0])
@@ -159,7 +293,7 @@ def test_targets_are_clamped_to_the_joint_limits():
 
 def test_packets_round_trip_and_reject_tampering():
     ch = Channel(b"s" * 16, b"k" * 32)
-    c = Command(7, 123, True, 5, (0.5, -0.25))
+    c = Command(7, 123, True, 5, (0.5, -0.25), 3)
     data = ch.seal_command(c)
     assert ch.open_command(data) == c
     for i in range(len(data)):
@@ -207,29 +341,28 @@ def test_a_free_joint_has_no_speed_cap_and_may_stay_short_of_its_target():
     assert b.f.phase == "following"
 
 
-def test_the_tool_works_only_while_following_and_after_a_seen_release():
+def test_a_release_and_press_in_one_burst_start_a_new_slow_sync():
     b = Bench()
+    b.engage([0.0, 0.0])
+    b.send([1.0, 0.0], deadman=False)
+    b.send([1.0, 0.0])
+    b.tick()
+    assert b.f.phase == "syncing"
+    assert b.run(1.0, [1.0, 0.0]) <= L.sync_velocity + 1e-9
 
-    def send(trigger, deadman=True):
-        b.seq += 1
-        b.f.receive(Command(b.seq, 0, deadman, 1, (0.0, 0.0), trigger), b.now, 0.05)
-        b.tick()
 
-    send(True, deadman=False)
-    for _ in range(50):
-        send(True)
-    assert b.f.phase == "following" and not b.f.tool_pressed
-    send(False)
-    assert not b.f.tool_pressed
-    send(True)
-    assert b.f.tool_pressed
+def test_a_release_during_a_link_hold_makes_the_next_press_sync_slowly():
+    b = Bench()
+    b.engage([0.0, 0.0])
     b.run(0.4)
-    assert b.f.phase == "held" and not b.f.tool_pressed
-    for _ in range(10):
-        send(True)
-    assert b.f.phase == "following" and not b.f.tool_pressed
-    send(False)
-    send(True)
-    assert b.f.tool_pressed
-    send(True, deadman=False)
-    assert not b.f.tool_pressed
+    assert b.f.phase == "held"
+    b.send([0.1, 0.0], deadman=False)
+    b.send([0.1, 0.0])
+    b.tick()
+    assert b.f.phase == "syncing"
+
+
+def test_the_sync_is_never_faster_than_the_speed_cap():
+    b = Bench(Limits(max_velocity=0.05))
+    b.run(0.1, [0.5, 0.0], deadman=False)
+    assert b.run(1.0, [0.5, 0.0]) <= 0.05 + 1e-9

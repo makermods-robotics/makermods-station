@@ -9,17 +9,16 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 MAGIC = b"MMTP"
-VERSION = 1
+VERSION = 2
 COMMAND, STATE = 1, 2
 DEADMAN = 0x01
-TRIGGER = 0x02
 MAC_BYTES = 16
 MAX_DATAGRAM = 1200
 
 PHASES = ("disarmed", "held", "syncing", "following", "fault")
 
 _HEAD = struct.Struct("!4sBBBB16sQQ")
-_COMMAND = struct.Struct("!Q")
+_COMMAND = struct.Struct("!QI")
 _STATE = struct.Struct("!BQQI")
 
 
@@ -30,7 +29,7 @@ class Command:
     deadman: bool
     echo_state_seq: int      # newest state the operator had when it read the leader; 0: none yet
     q: tuple[float, ...]
-    trigger: bool = False    # the leader's trigger is pulled: press the tool on this arm
+    press: int = 0           # how many times the deadman has been pressed in this session
 
 
 @dataclass(frozen=True)
@@ -77,8 +76,8 @@ class Channel:
         return joints, flags, seq, sent_us, body[_HEAD.size:]
 
     def seal_command(self, c: Command) -> bytes:
-        payload = _COMMAND.pack(c.echo_state_seq) + struct.pack(f"!{len(c.q)}f", *c.q)
-        return self._seal(COMMAND, (DEADMAN if c.deadman else 0) | (TRIGGER if c.trigger else 0), len(c.q), c.seq, c.sent_us, payload)
+        payload = _COMMAND.pack(c.echo_state_seq, c.press) + struct.pack(f"!{len(c.q)}f", *c.q)
+        return self._seal(COMMAND, DEADMAN if c.deadman else 0, len(c.q), c.seq, c.sent_us, payload)
 
     def open_command(self, data: bytes) -> Optional[Command]:
         opened = self._open(COMMAND, data)
@@ -87,8 +86,8 @@ class Channel:
         joints, flags, seq, sent_us, payload = opened
         if len(payload) != _COMMAND.size + 4 * joints:
             return None
-        return Command(seq, sent_us, bool(flags & DEADMAN), _COMMAND.unpack_from(payload)[0],
-                       struct.unpack_from(f"!{joints}f", payload, _COMMAND.size), bool(flags & TRIGGER))
+        echo, press = _COMMAND.unpack_from(payload)
+        return Command(seq, sent_us, bool(flags & DEADMAN), echo, struct.unpack_from(f"!{joints}f", payload, _COMMAND.size), press)
 
     def seal_state(self, s: State) -> bytes:
         n = len(s.q)

@@ -28,7 +28,6 @@ from metal_arm.arm import ArmState
 from metal_arm.teleop import SpeedCap
 
 from .control import Follower, Limits
-from .pruner import Pruner
 from .wire import MAX_DATAGRAM, Channel, State, saturate_ms
 
 log = logging.getLogger("makermods_station.teleop.host")
@@ -97,10 +96,9 @@ class CsvLog(threading.Thread):
 
 
 class Host:
-    def __init__(self, arm, bind: str, port: int, limits: Limits, allow_motion: bool, log_path: Optional[Path] = None, lead: bool = False, pruner: Optional[Pruner] = None,
+    def __init__(self, arm, bind: str, port: int, limits: Limits, allow_motion: bool, log_path: Optional[Path] = None, lead: bool = False,
                  clock: Callable[[], float] = time.monotonic):
         self.arm, self.limits, self.allow_motion, self.clock = arm, limits, allow_motion, clock
-        self.pruner = pruner
         self.joints = list(arm.joint_names)
         self.lead_s = damping_lead(arm.config.joints) if lead else None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -111,8 +109,10 @@ class Host:
         self.lifecycle = threading.Lock()    # torque-off reads, enable and stop exclude each other
         self.session: Optional[Session] = None
         self.parking = False
+        self.enabling = False
         self.unparked: Optional[str] = None
         self.done = threading.Event()
+        self.exit_asked = False     # set from a signal handler, which must not take a lock the loop may hold
         self.still_pose: Optional[list[float]] = None
         self.still_since = self.clock()
         self.tick_gap_ms = 0.0
@@ -134,6 +134,8 @@ class Host:
             old = self.session
             if old is not None and self.clock() - old.last_heard < SESSION_SILENT_S:
                 raise Refused("another operator's session is active")
+            if self.enabling:
+                raise Refused("torque is coming on for another session")
             if self.torque_on and not self.parking:
                 self.arm.hold_current_position()
             self.session = s = Session(self._follower())
@@ -146,6 +148,9 @@ class Host:
         with self.lock:
             if self.session is None or self.session.id.hex() != session_id:
                 raise Refused("no such session", 404)
+            # The session that asked for torque must still be there when it is on.
+            if self.enabling:
+                raise Refused("torque is coming on: close the session afterwards")
             self.session = None
             if self.torque_on and not self.parking:
                 self.arm.hold_current_position()
@@ -157,37 +162,61 @@ class Host:
         if not confirm_clear:
             raise Refused("confirm_clear is required: confirm that nobody is near the arm", 422)
         with self.lifecycle:
+            # From the session check on, the session stays (see close_session) and the control tick stands by. The
+            # SDK reports torque on before enable() returns: until the new follower is in place, the tick must not
+            # act on what the old one was sent while torque was off.
             with self.lock:
                 if self.session is None or self.session.id.hex() != session_id:
                     raise Refused("no such session", 404)
-            if self.arm.state is not ArmState.CONNECTED:
-                raise Refused(f"the arm is {self.arm.state.value}, not connected with torque off")
-            if not all(self.arm.refresh()):
-                raise Refused("not every motor answered")
-            quiet = self.clock() - self.still_since
-            if quiet < HANDLED_QUIET_S:
-                raise Refused(f"the arm was moved by hand {quiet:.0f} s ago")
-            for j, q in zip(self.arm.config.joints, self.arm.get_joint_positions()):
-                if not j.lo - LIMIT_TOLERANCE <= q <= j.hi + LIMIT_TOLERANCE:
-                    raise Refused(f"{j.name} is at {math.degrees(q):.1f} deg, outside its limits: move it by hand first")
-                if j.name in REST_JOINTS and abs(q) > REST_TOLERANCE:
-                    raise Refused(f"{j.name} is at {math.degrees(q):.1f} deg: fold the arm to rest first")
-            self.arm.enable(speed=ENABLE_SPEED)
-            with self.lock:
-                if self.session is not None:
-                    fresh = self._follower()
-                    fresh.last_seq = self.session.follower.last_seq
-                    self.session.follower = fresh
+                self.enabling = True
+            try:
+                self._enable()
+            finally:
+                # Also when enable() fails: torque may already be on. A press sent before torque and delivered
+                # after it echoes a state from before: forgetting those makes the new follower refuse it.
+                with self.lock:
+                    if self.torque_on:
+                        fresh = self._follower()
+                        fresh.last_seq = self.session.follower.last_seq
+                        self.session.follower = fresh
+                        self.session.state_times.clear()
+                    self.enabling = False
         log.warning("torque ON")
         return {"torque": "on"}
 
+    def _enable(self) -> None:
+        if self.arm.state is not ArmState.CONNECTED:
+            raise Refused(f"the arm is {self.arm.state.value}, not connected with torque off")
+        if not all(self.arm.refresh()):
+            raise Refused("not every motor answered")
+        pose = self.arm.get_joint_positions()
+        if self.still_pose is None or not all(abs(a - b) <= HANDLED_MOVE for a, b in zip(pose, self.still_pose)):
+            self.still_pose, self.still_since = pose, self.clock()
+        quiet = self.clock() - self.still_since
+        if quiet < HANDLED_QUIET_S:
+            raise Refused(f"the arm was moved by hand {quiet:.0f} s ago")
+        for j, q in zip(self.arm.config.joints, pose):
+            if not j.lo - LIMIT_TOLERANCE <= q <= j.hi + LIMIT_TOLERANCE:
+                raise Refused(f"{j.name} is at {math.degrees(q):.1f} deg, outside its limits: move it by hand first")
+            if j.name in REST_JOINTS and abs(q) > REST_TOLERANCE:
+                raise Refused(f"{j.name} is at {math.degrees(q):.1f} deg: fold the arm to rest first")
+        self.arm.enable(speed=ENABLE_SPEED)
+
+    def _not_off(self) -> list[int]:
+        """With torque off: the motors that have not confirmed it, by the SDK's count or by their newest feedback."""
+        if self.torque_on:
+            return []
+        return sorted(set(self.arm.unconfirmed_disable)
+                      | {m.motor_id for m in self.arm.motors if m.feedback is None or m.feedback.enabled is not False})
+
     def stop(self, confirm_clear: bool) -> dict:
         """Return to the pose torque came on at, verify it, then torque off."""
-        if not self.torque_on:
-            return {"torque": "off"}
-        if not confirm_clear:
-            raise Refused("confirm_clear is required: the arm moves back to rest", 422)
+        # Decided under the lock: an enable in progress must finish first, or its torque would outlive this answer.
         with self.lifecycle:
+            if not self.torque_on:
+                return {"torque": "off", "unconfirmed_motors": self._not_off()}
+            if not confirm_clear:
+                raise Refused("confirm_clear is required: the arm moves back to rest", 422)
             with self.lock:
                 self.parking = True
                 self.arm.hold_current_position()
@@ -199,12 +228,13 @@ class Host:
                     self.still_pose = None
                     if self.session is not None:
                         self.session.follower.fault("the arm was parked: open a new session")
-        if not released:
-            self.unparked = "the arm could not be verified at rest and is still holding"
-            raise Refused(self.unparked)
-        self.unparked = None
-        log.warning("at rest, torque off")
-        return {"torque": "off"}
+            if not released:
+                self.unparked = "the arm could not be verified at rest and is still holding"
+                raise Refused(self.unparked)
+            unconfirmed = self._not_off()
+            self.unparked = f"at rest, but motors {unconfirmed} did not confirm torque off" if unconfirmed else None
+        log.warning(self.unparked or "at rest, torque off")
+        return {"torque": "off", "unconfirmed_motors": unconfirmed}
 
     def status(self) -> dict:
         with self.lock:
@@ -214,10 +244,10 @@ class Host:
                 "accepted": s.follower.accepted, "refused": dict(s.follower.refused),
                 "silent_s": round(self.clock() - s.last_heard, 3), "last_seq": s.follower.last_seq}
         return {"state": self.arm.state.value, "torque": "on" if self.torque_on else "off", "fault": self.arm.fault_reason,
+                "unconfirmed_motors": self._not_off(),
                 "message": self.unparked, "allow_motion": self.allow_motion, "loop_hz": round(self.loop_hz, 1),
                 "tick_gap_max_ms": round(self.tick_gap_ms, 1), "uptime_s": round(self.clock() - self.started, 1),
-                "robot": {"joints": self.joints}, "teleop": teleop,
-                "pruner": self.pruner.status() if self.pruner else None}
+                "robot": {"joints": self.joints}, "teleop": teleop}
 
     def joint_state(self) -> dict:
         finite = lambda xs: [x if math.isfinite(x) else None for x in xs]   # noqa: E731
@@ -257,15 +287,10 @@ class Host:
         if self.still_pose is None or not all(abs(a - b) <= HANDLED_MOVE for a, b in zip(q, self.still_pose)):
             self.still_pose, self.still_since = q, self.clock()
 
-    def _tool(self, pressed: bool) -> None:
-        if self.pruner is not None:
-            self.pruner.set(pressed)
-
     def _control(self) -> None:
         arm = self.arm
         with self.lock:
-            if not self.torque_on or self.parking or self.session is None:
-                self._tool(False)
+            if not self.torque_on or self.parking or self.enabling or self.session is None:
                 return
             f = self.session.follower
             if arm.state is ArmState.FAULT:
@@ -274,7 +299,6 @@ class Host:
             if hot:
                 f.fault(f"{', '.join(hot)} above {MAX_TEMP_C:.0f} C")
             action = f.tick(self.clock(), arm.get_joint_positions())
-            self._tool(f.tool_pressed)
             if action.hold:
                 arm.hold_current_position()
                 log.info("hold: %s", f.reason)
@@ -308,12 +332,30 @@ class Host:
                 row += [f"{cmd[i]:.5f}", f"{q[i]:.5f}", f"{tau[i]:.4f}", f"{temp[i]:.1f}"]
             self.log.put(row)
 
+    def _leave(self) -> None:
+        """Asked to exit. With torque on the host holds and stays: nothing else could stop or park the arm."""
+        if not self.lifecycle.acquire(blocking=False):
+            return      # torque is coming on or going off: decided once that is over
+        try:
+            self.exit_asked = False
+            if not self.torque_on:
+                self.done.set()
+                return
+            with self.lock:
+                if self.session is not None:
+                    self.session.follower.fault("the host was told to exit")
+            log.error("torque is ON: holding and staying alive. Park the arm with `mm teleop park` first")
+        finally:
+            self.lifecycle.release()
+
     def run(self) -> None:
         threading.Thread(target=self.receive, daemon=True, name="teleop-udp").start()
         period, last = 1.0 / RATE_HZ, self.clock()
         window, ticks = last, 0
         while not self.done.is_set():
             begin = self.clock()
+            if self.exit_asked:
+                self._leave()
             if not self.torque_on and self.lifecycle.acquire(blocking=False):
                 try:
                     if self.arm.state is ArmState.CONNECTED:
@@ -332,8 +374,6 @@ class Host:
     def close(self) -> None:
         self.done.set()
         self.sock.close()
-        if self.pruner is not None:
-            self.pruner.close()
         if self.log:
             self.log.close()
 
@@ -422,7 +462,6 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-motion", action="store_true", help="let an operator turn torque on")
     ap.add_argument("--max-velocity", type=float, default=Limits.max_velocity, help="rad/s")
     ap.add_argument("--max-acceleration", type=float, default=Limits.max_acceleration, help="rad/s^2")
-    ap.add_argument("--pruner", metavar="SERIAL_PORT", help="pruner Arduino that the leader's trigger presses")
     ap.add_argument("--damping-lead", action="store_true", help="command ahead of the target to cancel motor damping lag")
     ap.add_argument("--hold-after", type=float, default=Limits.hold_after_s, help="s without a command before holding")
     ap.add_argument("--log", type=Path, help="CSV of every tick with torque on")
@@ -434,20 +473,12 @@ def main(argv=None) -> int:
     limits = Limits(max_velocity=a.max_velocity, max_acceleration=a.max_acceleration, hold_after_s=a.hold_after)
     arm = _arm(a)
     arm.connect()
-    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log, a.damping_lead,
-                Pruner(a.pruner) if a.pruner else None)
+    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log, a.damping_lead)
     server = make_http(host, a.bind, a.port, token)
     threading.Thread(target=server.serve_forever, daemon=True, name="teleop-http").start()
 
     def on_signal(signum, _frame):
-        # Exiting with torque on would leave nothing able to stop or park the arm.
-        if host.torque_on:
-            session = host.session
-            if session is not None:
-                session.follower.fault("the host was told to exit")
-            log.error("torque is ON: holding and staying alive. Park the arm with `mm teleop park` first")
-        else:
-            host.done.set()
+        host.exit_asked = True
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)

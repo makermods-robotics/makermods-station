@@ -25,7 +25,6 @@ from gi.repository import Gio, Gst  # noqa: E402
 from . import rtcp, stun  # noqa: E402
 from .bitrate import BitrateController, SendBudget  # noqa: E402
 from .capture import Camera  # noqa: E402
-from .rtp import with_zero_playout_delay  # noqa: E402
 from .sdp import Offer, Track, Transport, build_answer  # noqa: E402
 
 log = logging.getLogger(__name__)
@@ -49,11 +48,8 @@ TRACK = """
 appsrc name=frames_{i} is-live=true format=time
     caps=video/x-h264,stream-format=byte-stream,alignment=au
 ! rtph264pay name=pay_{i} pt={pt} ssrc={ssrc} mtu={mtu} timestamp-offset=0 aggregate-mode=zero-latency
-! {link}
 ! rtprtxsend name=rtx_{i} max-size-time={history} max-size-packets=0 ! mux.
 """
-EXTEND = """appsink name=plain_{i} buffer-list=true emit-signals=true sync=false async=false
-appsrc name=extended_{i} is-live=true format=time"""
 
 
 @dataclass
@@ -78,14 +74,13 @@ def certificate_fingerprint(pem: str) -> str:
 
 class ViewerSession:
     def __init__(self, offer: Offer, cameras: list[Camera], host: str, port: int,
-                 bitrate: int, min_bitrate: int, max_total: int, immediate: bool):
+                 bitrate: int, min_bitrate: int, max_total: int):
         self.id = secrets.token_hex(8)
         self._offer = offer
         self._ufrag, self._password = secrets.token_hex(4), secrets.token_hex(16)
         self._budget = SendBudget(max_total)
         self._controller = BitrateController(bitrate, min_bitrate)
         self._cameras = cameras
-        self._immediate = immediate and offer.playout_delay_id is not None
         self._peer: tuple[str, int] | None = None
         self._last_consent = time.monotonic()
         self._ready = False
@@ -114,7 +109,7 @@ class ViewerSession:
         self._pipeline.set_state(Gst.State.PLAYING)
         fingerprint = certificate_fingerprint(self._decrypt.get_property("pem"))
         self.answer = build_answer(offer, Transport(host, port, self._ufrag, self._password, fingerprint),
-                                   [lane.track for lane in self._lanes.values()], self._immediate)
+                                   [lane.track for lane in self._lanes.values()])
         self._thread = threading.Thread(target=self._receive, name="viewer", daemon=True)
         self._thread.start()
 
@@ -128,18 +123,14 @@ class ViewerSession:
 
     def _build_pipeline(self):
         tracks = (TRACK.format(i=i, pt=self._offer.h264_pt, ssrc=lane.track.ssrc, mtu=RTP_MTU,
-                               history=RTX_HISTORY_MS,
-                               link=EXTEND.format(i=i) if self._immediate else "identity silent=true") for i, lane in enumerate(self._lanes.values()))
+                               history=RTX_HISTORY_MS) for i, lane in enumerate(self._lanes.values()))
         pipeline = Gst.parse_launch(PIPELINE.format(id=f"viewer-{self.id}") + "".join(tracks))
         for i, lane in enumerate(self._lanes.values()):
             lane.source = pipeline.get_by_name(f"frames_{i}")
             lane.rtx = pipeline.get_by_name(f"rtx_{i}")
             lane.rtx.set_property("payload-type-map", _uint_map(self._offer.h264_pt, self._offer.rtx_pt))
             lane.rtx.set_property("ssrc-map", _uint_map(lane.track.ssrc, lane.track.rtx_ssrc))
-            lane.rtx.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._on_upstream_event)
-            if self._immediate:
-                pipeline.get_by_name(f"plain_{i}").connect(
-                    "new-sample", self._on_packets, pipeline.get_by_name(f"extended_{i}"))
+            lane.rtx.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._on_upstream_event, lane)
         pipeline.get_by_name("network").set_property("socket", self._gio_socket)
         pipeline.get_by_name("incoming").set_property("socket", self._decrypt_socket)
         pipeline.get_by_name("encrypt").connect("on-key-set", self._on_key_set)
@@ -170,21 +161,6 @@ class ViewerSession:
         lane.source.emit("push-buffer", buffer)
         lane.sent_frames += 1
         lane.sent_bytes += len(frame)
-
-    def _on_packets(self, sink, source):
-        sample = sink.emit("pull-sample")
-        batch = sample.get_buffer_list()
-        plain = [batch.get(i) for i in range(batch.length())] if batch else [sample.get_buffer()]
-        if source.get_property("caps") is None:
-            source.set_property("caps", sample.get_caps())
-        extended = Gst.BufferList.new()
-        for packet in plain:
-            data = packet.extract_dup(0, packet.get_size())
-            buffer = Gst.Buffer.new_wrapped(with_zero_playout_delay(data, self._offer.playout_delay_id))
-            buffer.pts, buffer.dts = packet.pts, packet.dts
-            extended.insert(-1, buffer)
-        source.emit("push-buffer-list", extended)
-        return Gst.FlowReturn.OK
 
     def stats(self) -> dict:
         return {"id": self.id, "connected": self._ready and self.active, "rtt_ms": _milliseconds(self._rtt),
@@ -258,10 +234,16 @@ class ViewerSession:
         for camera in self._cameras:
             camera.request_keyframe()
 
-    def _on_upstream_event(self, _pad, info):
+    def _on_upstream_event(self, _pad, info, lane: Lane):
         structure = info.get_event().get_structure()
-        if structure is not None and structure.get_name() == "GstRTPRetransmissionRequest" \
-                and not self._budget.admit_retransmission(time.monotonic()):
+        if structure is None or structure.get_name() != "GstRTPRetransmissionRequest":
+            return Gst.PadProbeReturn.OK
+        # A request can reach the branches of other cameras too. Only the branch that owns the packet resends it,
+        # so only that one may spend the budget.
+        known, ssrc = structure.get_uint("ssrc")
+        if known and ssrc != lane.track.ssrc:
+            return Gst.PadProbeReturn.OK
+        if not self._budget.admit_retransmission(time.monotonic()):
             self._refused_retransmissions += 1
             return Gst.PadProbeReturn.DROP
         return Gst.PadProbeReturn.OK

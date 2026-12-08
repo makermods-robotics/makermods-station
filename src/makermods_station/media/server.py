@@ -52,7 +52,7 @@ class Sender:
             if not camera.join(4):
                 log.error("camera %s did not stop in time", camera.name)
 
-    def connect(self, sdp: str, immediate: bool) -> dict:
+    def connect(self, sdp: str) -> dict:
         offer = parse_offer(sdp)
         if len(offer.mids) != len(self._cameras):
             raise OfferError(f"offer needs {len(self._cameras)} video sections")
@@ -62,7 +62,7 @@ class Sender:
                 self._session.close()
                 self._session = None
             self._session = ViewerSession(offer, self._cameras, options.bind, options.media_port, self._bitrate,
-                                          min(options.min_bitrate, self._bitrate), options.max_total, immediate)
+                                          min(options.min_bitrate, self._bitrate), options.max_total)
             return {"session": self._session.id, "sdp": self._session.answer}
 
     def drop_silent_viewer(self) -> None:
@@ -118,7 +118,7 @@ def make_server(sender: Sender, host: str, port: int, token: str) -> ThreadingHT
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict) or not isinstance(body.get("sdp"), str):
                     raise ValueError("body needs an sdp string")
-                self._json(200, sender.connect(body["sdp"], body.get("immediate") is True))
+                self._json(200, sender.connect(body["sdp"]))
             except ValueError as error:
                 self._json(400, {"error": str(error)})
             except Exception:
