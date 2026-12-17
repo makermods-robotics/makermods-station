@@ -1,4 +1,4 @@
-"""One USB camera: hardware JPEG decode and H.264 encode, restarted whenever it fails or returns."""
+"""One USB camera as H.264, encoded in hardware where there is an encoder, restarted whenever it fails or returns."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ from typing import Callable
 import gi
 
 gi.require_version("Gst", "1.0")
-from gi.repository import Gst  # noqa: E402
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gst, GstVideo  # noqa: E402
 
 from .devices import ExposureGuard, capture_node  # noqa: E402
 from .options import CameraSpec  # noqa: E402
@@ -19,13 +20,23 @@ from .options import CameraSpec  # noqa: E402
 log = logging.getLogger(__name__)
 
 LEAKY_QUEUE = "queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0"
-# Keyframes come from the staggered timer in _watch, so the encoder's own interval is out of the way.
-PIPELINE = f"""
-v4l2src name=source device={{node}} ! image/jpeg,width=640,height=480,framerate=30/1
-! {LEAKY_QUEUE} ! nvv4l2decoder mjpeg=1 ! nvvidconv ! video/x-raw(memory:NVMM),format=NV12
+# Keyframes come from the staggered timer in _watch, so the encoders' own intervals are out of the way.
+JETSON = f"""
+nvv4l2decoder mjpeg=1 ! nvvidconv ! video/x-raw(memory:NVMM),format=NV12
 ! {LEAKY_QUEUE} ! nvv4l2h264enc name=encoder bitrate={{bitrate}} control-rate=1 profile=0 preset-level=1
     num-B-Frames=0 num-Ref-Frames=1 insert-sps-pps=true iframeinterval=100000 idrinterval=100000
     maxperf-enable=true vbv-size={{vbv}}
+"""
+# Some Jetson modules, such as the Orin Nano, have no H.264 encoder. About 30% of a core per camera there.
+SOFTWARE = f"""
+jpegdec ! videoconvert ! video/x-raw,format=I420
+! {LEAKY_QUEUE} ! x264enc name=encoder bitrate={{kilobits}} tune=zerolatency speed-preset=ultrafast threads=1
+    bframes=0 key-int-max=100000 vbv-buf-capacity={{vbv_ms}}
+! video/x-h264,profile=constrained-baseline
+"""
+PIPELINE = f"""
+v4l2src name=source device={{node}} ! image/jpeg,width=640,height=480,framerate=30/1
+! {LEAKY_QUEUE} ! {{coder}}
 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au
 ! appsink name=frames sync=false async=false emit-signals=true max-buffers=4
 """
@@ -119,8 +130,11 @@ class Camera:
     def _stream(self, node: str) -> None:
         if self._exposure is not None:
             self._exposure.force_full_rate(self._spec.usb_path, node)
-        pipeline = Gst.parse_launch(PIPELINE.format(node=node, bitrate=self._bitrate,
-                                                    vbv=int(self._bitrate * VBV_SECONDS)))
+        bitrate = self._bitrate
+        hardware = Gst.ElementFactory.find("nvv4l2h264enc") is not None
+        coder = (JETSON if hardware else SOFTWARE).format(
+            bitrate=bitrate, vbv=int(bitrate * VBV_SECONDS), kilobits=bitrate // 1000, vbv_ms=int(VBV_SECONDS * 1000))
+        pipeline = Gst.parse_launch(PIPELINE.format(node=node, coder=coder))
         pipeline.use_clock(Gst.SystemClock.obtain())
         self._last_sequence = None
         self._status = "starting"
@@ -130,13 +144,12 @@ class Camera:
         try:
             if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError(_error_text(pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR)))
-            self._watch(pipeline)
+            self._watch(pipeline, hardware, bitrate)
         finally:
             pipeline.set_state(Gst.State.NULL)
 
-    def _watch(self, pipeline) -> None:
+    def _watch(self, pipeline, hardware: bool, bitrate: int) -> None:
         bus, encoder = pipeline.get_bus(), pipeline.get_by_name("encoder")
-        bitrate = encoder.get_property("bitrate")
         started = time.monotonic()
         next_keyframe = _next_slot(started, self._slot)
         while not self._stop.is_set():
@@ -144,7 +157,7 @@ class Camera:
             if message is not None:
                 raise RuntimeError(_error_text(message))
             now = time.monotonic()
-            # The encoder segfaults when it is controlled before its first frame has opened the hardware.
+            # The Jetson encoder segfaults when it is controlled before its first frame has opened the hardware.
             if self._last_frame <= started:
                 if now - started > START_TIMEOUT:
                     raise RuntimeError("no first frame")
@@ -153,13 +166,17 @@ class Camera:
                 raise RuntimeError("frames stopped")
             if self._bitrate != bitrate:
                 bitrate = self._bitrate
-                encoder.set_property("bitrate", bitrate)
+                encoder.set_property("bitrate", bitrate if hardware else bitrate // 1000)
             wanted = self._keyframe_wanted.is_set() and now - self._last_keyframe >= KEYFRAME_MIN_GAP
             if now >= next_keyframe or wanted:
                 self._keyframe_wanted.clear()
                 self._last_keyframe = now
                 next_keyframe = _next_slot(now, self._slot)
-                encoder.emit("force-IDR")
+                if hardware:
+                    encoder.emit("force-IDR")
+                else:
+                    encoder.get_static_pad("src").send_event(
+                        GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0))
 
     def _on_captured(self, _pad, info, pipeline):
         buffer = info.get_buffer()
@@ -172,9 +189,11 @@ class Camera:
         return Gst.PadProbeReturn.OK
 
     def _on_encoded(self, sink, pipeline):
-        buffer = sink.emit("pull-sample").get_buffer()
+        sample = sink.emit("pull-sample")
+        buffer = sample.get_buffer()
         now = time.monotonic()
-        captured_at = pipeline.get_base_time() + buffer.pts
+        # x264enc starts its timestamps at 1000 hours and says so in the segment.
+        captured_at = pipeline.get_base_time() + sample.get_segment().to_running_time(Gst.Format.TIME, buffer.pts)
         self._last_frame = now
         self._status = "live"
         self._encoded.mark(now)

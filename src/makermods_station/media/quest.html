@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quest3s leader</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg: #111418; --fg: #e8eaed; --dim: #9aa0a6; --ok: #6dd58c; --bad: #f28b82; --accent: #8ab4f8; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
+         font: 18px/1.45 system-ui, sans-serif; }
+  main { max-width: 34rem; padding: 2rem 1rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+  button { font: inherit; font-size: 1.3rem; padding: 0.8rem 2.2rem; border-radius: 0.6rem; border: 0;
+           background: var(--accent); color: #0b1020; cursor: pointer; }
+  button:disabled { background: #3c4043; color: var(--dim); cursor: default; }
+  #link.ok { color: var(--ok); } #link.bad { color: var(--bad); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 0.2rem 1rem; color: var(--dim); }
+  dd { margin: 0; color: var(--fg); font-variant-numeric: tabular-nums; }
+  ul { color: var(--dim); padding-left: 1.2rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>quest3s leader</h1>
+  <p id="link" class="bad">connecting…</p>
+  <p><button id="enter" disabled>Enter</button></p>
+  <dl>
+    <dt>session</dt><dd id="session">none</dd>
+    <dt>cameras</dt><dd id="cameras">–</dd>
+    <dt>path</dt><dd id="path">–</dd>
+    <dt>round trip</dt><dd id="trip">–</dd>
+    <dt>frames sent</dt><dd id="sent">0</dd>
+    <dt>frame rate</dt><dd id="rate">–</dd>
+  </dl>
+  <ul>
+    <li>Hold the grip to move the arm with your hand. Let go to stop it.</li>
+    <li>The trigger closes the gripper.</li>
+    <li>Hold A or X to drive the arm to its ready pose.</li>
+    <li>B or Y stops control of every arm. A buzz means the arm cannot keep up with your hand.</li>
+    <li>Each hand drives the arm on its side. The arms are drawn in front of you as they stand, with the cameras
+        behind them. Click a thumbstick to place them in front of you again.</li>
+    <li>The outline under an arm: green follows, yellow moves slowly to your hand, grey holds, orange is held back,
+        red is a fault. A red outline with no arm on it means the operator computer is not sending the arm.</li>
+    <li>A red frame around a camera means its picture has stopped.</li>
+    <li>Path "socket" is the USB cable. Over Wi-Fi it is the slower way, used when no "direct" path opens.</li>
+  </ul>
+</main>
+<script>
+"use strict";
+const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+const $ = (id) => document.getElementById(id);
+let ws = null, session = null, sent = 0, rateCount = 0, rateSince = performance.now();
+let peer = null, channel = null;   // the direct path: a WebRTC data channel, offered over the socket
+let offers = 0;                    // the newest offer's id: an answer to an older one is not for this peer
+let newest = 0;                    // the operator computer's count on its newest message seen
+const GRIP_OFF = 0.4;              // the grip value the operator computer takes as let go (GRIP_OFF in quest.py)
+const released = {}, aReleased = {}; // by hand: the frame time the grip, and A or X, was last let go
+const PAGE = Array.from(crypto.getRandomValues(new Uint8Array(8)), (v) => v.toString(16)).join("-");
+const stopDown = {};               // by hand: B or Y is down
+let stops = 0;                     // how often B or Y went down since this page was loaded
+let stoppedAt = null;              // the frame time of the newest of them
+let trip = null;                   // ms from sending a frame to hearing of it again
+const REPLACED = 4001;    // the operator computer closed this page's link because another page is driving
+const arms = {};          // by hand: what the operator computer last said the arm looks like
+let place = null;         // where the drawn arm stands in the room: { origin: [x, y, z], yaw }
+let placeHeld = false;
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${scheme}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  const socket = ws;
+  ws.onopen = () => {
+    $("link").textContent = "linked to the operator computer"; $("link").className = "ok";
+    newest = 0;
+    offerDirect(socket).catch(dropDirect);
+    if (session && !viewer) openCameras();
+  };
+  ws.onclose = (event) => {
+    $("link").className = "bad";
+    dropDirect();
+    if (viewer && !viewer.answered) closeCameras();     // its answer would have come on this socket
+    for (const hand in arms) delete arms[hand];
+    if (event.code === REPLACED) {
+      $("link").textContent = "another page took the link: reload this one to use it here";
+      return;
+    }
+    $("link").textContent = "not linked: retrying";
+    setTimeout(connect, 1000);
+  };
+  ws.onmessage = (event) => receive(event.data);
+}
+
+function receive(data) {
+  let message;
+  try { message = JSON.parse(data); } catch { return; }
+  // The direct path keeps no order: a message older than one already seen is dropped.
+  if (typeof message.k === "number") {
+    if (message.k <= newest) return;
+    newest = message.k;
+  }
+  for (const [kind, body] of Object.entries(message)) {
+    if (kind === "pulse" && session) pulse(body);
+    else if (kind.startsWith("arm:")) arms[kind.slice(4)] = { ...body, at: performance.now() - body.age };
+    else if (kind === "echo") trip = performance.now() - body[0] - body[1];
+    else if (kind === "answer") answered(body);
+    else if (kind === "cameras") camerasAnswered(body);
+  }
+}
+
+const directOpen = () => Boolean(channel) && channel.readyState === "open";
+
+function dropDirect() {
+  const old = peer;
+  peer = channel = null;
+  if (old) old.close();
+}
+
+/** Offer the operator computer a channel that drops a late packet instead of resending it. */
+async function offerDirect(socket) {
+  if (!window.RTCPeerConnection) return;
+  const mine = peer = new RTCPeerConnection({ iceServers: [] });
+  const id = offers += 1;
+  const frames = mine.createDataChannel("frames", { ordered: false, maxRetransmits: 0 });
+  frames.onopen = () => { if (peer === mine) channel = frames; };
+  frames.onmessage = (event) => { if (peer === mine) receive(event.data); };
+  mine.onconnectionstatechange = () => {
+    if (peer !== mine || !["disconnected", "failed", "closed"].includes(mine.connectionState)) return;
+    dropDirect();
+    setTimeout(() => {
+      if (ws === socket && socket.readyState === WebSocket.OPEN && !peer) offerDirect(socket).catch(dropDirect);
+    }, 2000);
+  };
+  await mine.setLocalDescription(await mine.createOffer());
+  // The offer has to carry this browser's addresses, and they are gathered after it is made.
+  await new Promise((resolve) => {
+    const done = () => { if (mine.iceGatheringState === "complete") resolve(); };
+    mine.addEventListener("icegatheringstatechange", done);
+    setTimeout(resolve, 1000);
+    done();
+  });
+  if (peer === mine && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ offer: { id, sdp: mine.localDescription.sdp } }));
+  }
+}
+
+function answered({ id, sdp }) {
+  if (!peer || id !== offers) return;
+  if (!sdp) { dropDirect(); return; }
+  peer.setRemoteDescription({ type: "answer", sdp }).catch(dropDirect);
+}
+
+// ── the cameras ──
+let viewer = null;        // { peer, answered, feeds } while a session shows them
+let asked = 0;            // the newest camera request's id
+let answeredNames = false;
+const FROZEN_MS = 1000;
+const ANSWER_MS = 10000;
+
+/** Ask the operator computer for the cameras; its answers come to camerasAnswered. */
+function openCameras() {
+  closeCameras();
+  if (!window.RTCPeerConnection || !session || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const id = asked += 1;
+  answeredNames = false;
+  ws.send(JSON.stringify({ cameras: { id } }));
+  setTimeout(() => { if (id === asked && !answeredNames) retryCameras(); }, ANSWER_MS);
+}
+
+function closeCameras() {
+  const old = viewer;
+  viewer = null;
+  if (old) {
+    old.peer.close();
+    for (const feed of old.feeds) { feed.video.srcObject = null; if (feed.texture) feed.gl.deleteTexture(feed.texture); }
+  }
+  $("cameras").textContent = "–";
+}
+
+function retryCameras() {
+  const id = asked;
+  closeCameras();
+  $("cameras").textContent = "not answering: retrying";
+  setTimeout(() => { if (id === asked) openCameras(); }, 2000);
+}
+
+async function camerasAnswered({ id, names, sdp, error }) {
+  if (id !== asked || !session) return;
+  if (error) return retryCameras();
+  answeredNames = true;
+  if (sdp) {
+    if (!viewer) return;
+    viewer.answered = true;
+    viewer.peer.setRemoteDescription({ type: "answer", sdp }).catch(retryCameras);
+    return;
+  }
+  if (!names.length) { $("cameras").textContent = "none"; return; }
+  const peer = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+  const feeds = names.map((name) => {
+    const { receiver } = peer.addTransceiver("video", { direction: "recvonly" });
+    if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+    const video = Object.assign(document.createElement("video"), { muted: true, autoplay: true, playsInline: true });
+    video.srcObject = new MediaStream([receiver.track]);
+    video.play().catch(() => {});
+    return { name, video, texture: null, frames: 0, at: 0, taken: 0 };
+  });
+  const mine = viewer = { peer, feeds, answered: false };
+  setTimeout(() => { if (viewer === mine && !mine.answered) retryCameras(); }, ANSWER_MS);
+  $("cameras").textContent = names.join(", ");
+  peer.onconnectionstatechange = () => {
+    if (viewer && viewer.peer === peer && peer.connectionState === "failed") retryCameras();
+  };
+  try {
+    await peer.setLocalDescription(await peer.createOffer());
+    if (viewer && viewer.peer === peer) ws.send(JSON.stringify({ cameras: { id, sdp: peer.localDescription.sdp } }));
+  } catch { if (viewer && viewer.peer === peer) retryCameras(); }
+}
+
+function pulse({ hand, strength, ms }) {
+  for (const source of session.inputSources) {
+    if (source.handedness !== hand) continue;
+    const actuator = source.gamepad && source.gamepad.hapticActuators && source.gamepad.hapticActuators[0];
+    if (actuator && actuator.pulse) actuator.pulse(strength, ms);
+  }
+}
+
+function at(transform) {
+  const p = transform.position, q = transform.orientation;
+  return { p: [p.x, p.y, p.z], q: [q.x, q.y, q.z, q.w] };
+}
+
+function controller(frame, space, source, t) {
+  const held = source.gripSpace && frame.getPose(source.gripSpace, space);
+  const pad = source.gamepad;
+  if (!pad) return null;
+  const button = (i) => pad.buttons[i] || { pressed: false, value: 0 };
+  const hand = source.handedness;
+  // A frame can be lost on the way: each one also says when the grip was last let go and how often B or Y went down.
+  if (button(1).value <= GRIP_OFF) released[hand] = t;
+  if (!button(4).pressed) aReleased[hand] = t;
+  if (button(5).pressed && !stopDown[hand]) { stops += 1; stoppedAt = t; }
+  stopDown[hand] = button(5).pressed;
+  // Also without a pose: the buttons must reach the operator computer, B and Y above all.
+  return { ...(held ? at(held.transform) : {}), tracked: Boolean(held) && !held.emulatedPosition, trigger: button(0).value, grip: button(1).value,
+           stick: button(3).pressed, a: button(4).pressed, b: button(5).pressed,
+           released: released[hand] ?? null, a_released: aReleased[hand] ?? null };
+}
+
+// ── the drawn arms and cameras ──
+const PHASE_COLOR = { following: [0.35, 0.85, 0.5], syncing: [0.95, 0.75, 0.3], held: [0.6, 0.66, 0.74],
+                      disarmed: [0.4, 0.42, 0.46], fault: [0.95, 0.35, 0.3] };
+const LIMITED_COLOR = [1.0, 0.5, 0.15];
+const BAR_COLOR = [0.8, 0.83, 0.87];
+const JOINT_COLOR = [0.54, 0.7, 0.97];
+const FRAME_COLOR = [0.28, 0.3, 0.34];
+const ALARM_COLOR = [0.95, 0.35, 0.3];
+const FACE_SHADE = [1.0, 0.62, 0.86, 0.74, 0.92, 0.68];
+const ARMS_APART = 0.6;   // m between the bases of two arms
+const CREASE = 0.7;       // cosine of the angle between two faces above which their shared edge is drawn smooth
+// Where a camera stands, in the arms' frame (x ahead, y left, z up), by the side in its name; yaw turns it to the viewer.
+const PANELS = { middle: { at: [0.6, 0, 1.0], yaw: 0, width: 0.72 },
+                 left: { at: [0.4, 0.68, 0.92], yaw: -0.6, width: 0.56 },
+                 right: { at: [0.4, -0.68, 0.92], yaw: 0.6, width: 0.56 } };
+
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = (a) => { const n = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / n, a[1] / n, a[2] / n]; };
+
+/** A bar of square section from a to b, as triangles with a shade per face. */
+function bar(out, a, b, half, color) {
+  const along = unit(sub(b, a));
+  const side = unit(cross(along, Math.abs(along[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0]));
+  const u = scale(side, half), v = scale(cross(along, side), half);
+  const corner = (end, su, sv) => add(add(end, scale(u, su)), scale(v, sv));
+  const c = [corner(a, -1, -1), corner(a, 1, -1), corner(a, 1, 1), corner(a, -1, 1),
+             corner(b, -1, -1), corner(b, 1, -1), corner(b, 1, 1), corner(b, -1, 1)];
+  const faces = [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]];
+  faces.forEach((f, i) => {
+    const shade = FACE_SHADE[i];
+    for (const k of [0, 1, 2, 0, 2, 3]) out.push(...c[f[k]], color[0] * shade, color[1] * shade, color[2] * shade);
+  });
+}
+
+const block = (out, at, half, color) => bar(out, add(at, [0, -half, 0]), add(at, [0, half, 0]), half, color);
+
+/** The arms' frame (x ahead, y left, z up) in the room, standing at ``place``. Column-major, as WebGL takes it. */
+function roomMatrix() {
+  const s = Math.sin(place.yaw), c = Math.cos(place.yaw), o = place.origin;
+  return new Float32Array([-s, 0, -c, 0, -c, 0, s, 0, 0, 1, 0, 0, o[0], o[1], o[2], 1]);
+}
+
+/** Three rows of four numbers, as the operator computer sends a pose. */
+const matrix = (m) => new Float32Array([m[0], m[4], m[8], 0, m[1], m[5], m[9], 0, m[2], m[6], m[10], 0,
+                                        m[3], m[7], m[11], 1]);
+const moved = (x, y, z) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
+const apply = (m, p) => [0, 1, 2].map((i) => m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i]);
+
+function multiply(a, b) {
+  const out = new Float32Array(16);
+  for (let col = 0; col < 4; col++) for (let row = 0; row < 4; row++) {
+    let sum = 0;
+    for (let k = 0; k < 4; k++) sum += a[k * 4 + row] * b[col * 4 + k];
+    out[col * 4 + row] = sum;
+  }
+  return out;
+}
+
+/** Stand the arms half a metre ahead of the viewer, facing away from them, on a table below their eyes. */
+function placeAhead(pose) {
+  const m = pose.transform.matrix;
+  const ahead = unit([-m[8], 0, -m[10]]);
+  const p = pose.transform.position;
+  place = { origin: [p.x + ahead[0] * 0.5, Math.max(0.3, p.y - 0.75), p.z + ahead[2] * 0.5],
+            yaw: Math.atan2(-ahead[0], -ahead[2]) };
+}
+
+// Arm models by name: null while loading or when there is none, and the arm is then drawn as bars.
+const models = {};
+
+async function loadModel(name) {
+  models[name] = null;
+  const get = async (file) => {
+    const response = await fetch(`/models/${encodeURIComponent(name)}/${file}`);
+    if (!response.ok) throw new Error(`${file}: ${response.status}`);
+    return response;
+  };
+  const { parts } = await (await get("model.json")).json();
+  models[name] = await Promise.all(parts.map(async (part) => (
+    { ...part, origin: matrix(part.origin), vertices: smooth(await (await get(part.mesh)).arrayBuffer()), buffer: null })));
+}
+
+/** A binary STL as position and normal per corner. STL has one normal per face: corners that meet at the same point
+ *  share theirs unless the faces meet at a crease. */
+function smooth(buffer) {
+  const data = new DataView(buffer), faces = data.getUint32(80, true);
+  const corners = [], normals = [], at = new Map();
+  for (let f = 0; f < faces; f++) {
+    const base = 84 + f * 50 + 12;
+    const p = [0, 1, 2].map((k) => [0, 4, 8].map((o) => data.getFloat32(base + k * 12 + o, true)));
+    const area = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+    for (const point of p) {
+      const key = point.map((v) => Math.round(v * 1e5)).join();
+      if (!at.has(key)) at.set(key, []);
+      at.get(key).push(f);
+      corners.push({ point, key });
+    }
+    normals.push({ area, unit: unit(area) });
+  }
+  const out = new Float32Array(corners.length * 6);
+  corners.forEach(({ point, key }, i) => {
+    const own = normals[Math.floor(i / 3)].unit;
+    let sum = [0, 0, 0];
+    for (const f of at.get(key)) if (dot(normals[f].unit, own) > CREASE) sum = add(sum, normals[f].area);
+    out.set(point, i * 6);
+    out.set(unit(sum), i * 6 + 3);
+  });
+  return out;
+}
+
+const STALE_MS = 1000;    // an arm not heard of for this long is not drawn, and its outline turns red
+
+/** Each arm's base in the room: side by side when both are sent. */
+function armBase(hand, count, room) {
+  return count < 2 ? room : multiply(room, moved(0, (hand === "left" ? 0.5 : -0.5) * ARMS_APART, 0));
+}
+
+function outline(out, base, color) {
+  const corners = [[-0.1, -0.26, 0], [0.6, -0.26, 0], [0.6, 0.26, 0], [-0.1, 0.26, 0]].map((p) => apply(base, p));
+  corners.forEach((corner, i) => bar(out, corner, corners[(i + 1) % 4], 0.004, color));
+}
+
+/** An arm without a model: bars between its joints, and two prongs along the tool's approach (its z). */
+function armBars(out, base, arm) {
+  const tool = matrix(arm.tool);
+  const points = [...arm.links, arm.tool].map((m) => apply(base, [m[3], m[7], m[11]]));
+  for (let i = 0; i + 1 < points.length; i++) {
+    if (Math.hypot(...sub(points[i + 1], points[i])) > 1e-4) bar(out, points[i], points[i + 1], 0.012, BAR_COLOR);
+  }
+  points.slice(0, -1).forEach((point) => block(out, point, 0.019, JOINT_COLOR));
+  const spread = 0.008 + 0.035 * arm.grip;
+  const prong = (side, z) => apply(base, apply(tool, [0, side * spread, z]));
+  bar(out, prong(-1, 0), prong(1, 0), 0.006, JOINT_COLOR);
+  for (const side of [-1, 1]) bar(out, prong(side, 0), prong(side, 0.05), 0.006, JOINT_COLOR);
+}
+
+function program(gl, vertex, fragment, attributes, uniforms) {
+  const p = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, "precision mediump float;" + fragment]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(p, shader);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(`shader: ${gl.getProgramInfoLog(p)}`);
+  const of = (names, find) => Object.fromEntries(names.map((name) => [name, find.call(gl, p, name)]));
+  return { p, attributes: Object.entries(attributes).map(([name, size]) => ({ at: gl.getAttribLocation(p, name), size })),
+           ...of(uniforms, gl.getUniformLocation) };
+}
+
+const programs = (gl) => ({
+  bars: program(gl,
+    "attribute vec3 position, color; uniform mat4 viewProjection; varying vec3 shade;" +
+    "void main() { shade = color; gl_Position = viewProjection * vec4(position, 1.0); }",
+    "varying vec3 shade; void main() { gl_FragColor = vec4(shade, 1.0); }",
+    { position: 3, color: 3 }, ["viewProjection"]),
+  mesh: program(gl,
+    "attribute vec3 position, normal; uniform mat4 viewProjection, model; varying vec3 n, at;" +
+    "void main() { vec4 p = model * vec4(position, 1.0); n = mat3(model) * normal; at = p.xyz;" +
+    " gl_Position = viewProjection * p; }",
+    "varying vec3 n, at; uniform vec3 color, eye;" +
+    "void main() { vec3 m = normalize(n), e = normalize(eye - at);" +
+    " float sky = 0.5 + 0.5 * m.y, lamp = max(dot(m, normalize(vec3(0.4, 0.9, 0.3))), 0.0);" +
+    " float gloss = pow(max(dot(m, normalize(e + vec3(0.4, 0.9, 0.3))), 0.0), 30.0);" +
+    " gl_FragColor = vec4(color * (0.22 + 0.3 * sky + 0.5 * lamp) + 0.12 * gloss, 1.0); }",
+    { position: 3, normal: 3 }, ["viewProjection", "model", "color", "eye"]),
+  video: program(gl,
+    "attribute vec2 corner; uniform mat4 viewProjection, model; varying vec2 uv;" +
+    "void main() { uv = vec2(corner.x + 0.5, 0.5 - corner.y); gl_Position = viewProjection * model * vec4(corner, 0.0, 1.0); }",
+    "varying vec2 uv; uniform sampler2D picture; void main() { gl_FragColor = vec4(texture2D(picture, uv).rgb, 1.0); }",
+    { corner: 2 }, ["viewProjection", "model", "picture"]),
+  dynamic: gl.createBuffer(),
+  quad: staticBuffer(gl, new Float32Array([-0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5])),
+});
+
+function staticBuffer(gl, data) {
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return buffer;
+}
+
+function use(gl, shader, buffer) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  const stride = 4 * shader.attributes.reduce((sum, a) => sum + a.size, 0);
+  let offset = 0;
+  for (const { at, size } of shader.attributes) {
+    gl.enableVertexAttribArray(at);
+    gl.vertexAttribPointer(at, size, gl.FLOAT, false, stride, offset);
+    offset += 4 * size;
+  }
+}
+
+/** Take the newest picture of each camera, and say where each stands: [{ feed, model, frozen }]. */
+function panels(gl, room) {
+  if (!viewer) return [];
+  const now = performance.now();
+  const used = { left: 0, right: 0, middle: 0 };
+  return viewer.feeds.map((feed) => {
+    const { video } = feed;
+    const frames = video.getVideoPlaybackQuality().totalVideoFrames;
+    const fresh = frames !== feed.frames;
+    if (fresh) { feed.frames = frames; feed.at = now; }
+    // Taken now and then in any case, should this browser not count frames while a session is on.
+    if (video.readyState >= 2 && video.videoWidth && (fresh || now - feed.taken > 200)) {
+      feed.taken = now;
+      if (!feed.texture) {
+        feed.gl = gl;
+        feed.texture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, feed.texture);
+        for (const wrap of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, wrap, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, feed.texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+    }
+    const slot = /left/i.test(feed.name) ? "left" : /right/i.test(feed.name) ? "right" : "middle";
+    const { at, yaw, width } = PANELS[slot];
+    const above = used[slot]++ * (width * 0.75 + 0.04);
+    const height = width * (video.videoWidth ? video.videoHeight / video.videoWidth : 0.75);
+    const s = Math.sin(yaw), c = Math.cos(yaw);
+    // Columns: the panel's width runs to the viewer's right (-y), its height up (z), its face towards them (-x).
+    const stand = new Float32Array([-s * width, -c * width, 0, 0, 0, 0, height, 0, -c, s, 0, 0, at[0], at[1], at[2] + above, 1]);
+    return { feed, model: multiply(room, stand), frozen: now - feed.at > FROZEN_MS };
+  });
+}
+
+function draw(gl, shaders, layer, pose) {
+  const room = roomMatrix(), shown = Object.entries(arms), now = performance.now(), lines = [], meshes = [];
+  if (!shown.length) outline(lines, room, ALARM_COLOR);
+  for (const [hand, arm] of shown) {
+    const base = armBase(hand, shown.length, room);
+    if (now - arm.at > STALE_MS) { outline(lines, base, ALARM_COLOR); continue; }
+    outline(lines, base, arm.limited ? LIMITED_COLOR : (PHASE_COLOR[arm.phase] || PHASE_COLOR.held));
+    if (arm.model && !(arm.model in models)) loadModel(arm.model).catch((e) => console.warn("arm model", e));
+    const parts = arm.model && models[arm.model];
+    if (!parts) { armBars(lines, base, arm); continue; }
+    const links = arm.links.map((m) => multiply(base, matrix(m)));
+    for (const part of parts) {
+      if (!part.buffer) part.buffer = staticBuffer(gl, part.vertices);
+      const slide = part.slide ? multiply(links[part.link], moved(...scale(part.slide, arm.grip))) : links[part.link];
+      meshes.push({ part, model: multiply(slide, part.origin) });
+    }
+  }
+  const pictures = panels(gl, room);
+  for (const { model, frozen } of pictures) {
+    const corners = [[-0.5, -0.5, 0], [0.5, -0.5, 0], [0.5, 0.5, 0], [-0.5, 0.5, 0]].map((p) => apply(model, p));
+    corners.forEach((corner, i) => bar(lines, corner, corners[(i + 1) % 4], 0.004, frozen ? ALARM_COLOR : FRAME_COLOR));
+  }
+  gl.enable(gl.DEPTH_TEST);
+  gl.bindBuffer(gl.ARRAY_BUFFER, shaders.dynamic);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lines), gl.DYNAMIC_DRAW);
+  for (const view of pose.views) {
+    const port = layer.getViewport(view), eye = view.transform.position;
+    const viewProjection = multiply(view.projectionMatrix, view.transform.inverse.matrix);
+    const start = (shader) => { gl.useProgram(shader.p); gl.uniformMatrix4fv(shader.viewProjection, false, viewProjection); };
+    gl.viewport(port.x, port.y, port.width, port.height);
+    start(shaders.bars);
+    use(gl, shaders.bars, shaders.dynamic);
+    gl.drawArrays(gl.TRIANGLES, 0, lines.length / 6);
+    start(shaders.mesh);
+    gl.uniform3f(shaders.mesh.eye, eye.x, eye.y, eye.z);
+    for (const { part, model } of meshes) {
+      use(gl, shaders.mesh, part.buffer);
+      gl.uniformMatrix4fv(shaders.mesh.model, false, model);
+      gl.uniform3fv(shaders.mesh.color, part.color);
+      gl.drawArrays(gl.TRIANGLES, 0, part.vertices.length / 6);
+    }
+    start(shaders.video);
+    use(gl, shaders.video, shaders.quad);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(shaders.video.picture, 0);
+    for (const { feed, model } of pictures) {
+      if (!feed.texture) continue;
+      gl.bindTexture(gl.TEXTURE_2D, feed.texture);
+      gl.uniformMatrix4fv(shaders.video.model, false, model);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+  }
+}
+
+async function enter() {
+  const xr = navigator.xr;
+  const mode = (await xr.isSessionSupported("immersive-ar")) ? "immersive-ar" : "immersive-vr";
+  session = await xr.requestSession(mode, { requiredFeatures: ["local-floor"] });
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl", { xrCompatible: true, alpha: true });
+  const shaders = programs(gl);
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  const space = await session.requestReferenceSpace("local-floor");
+  $("session").textContent = mode;
+  $("enter").disabled = true;
+  place = null;
+  session.addEventListener("end", () => {
+    session = null;
+    closeCameras();
+    for (const parts of Object.values(models)) for (const part of parts || []) part.buffer = null;
+    $("session").textContent = "none"; $("enter").disabled = false;
+  });
+  openCameras();
+
+  session.requestAnimationFrame(function onFrame(t, frame) {
+    if (!session) return;
+    session.requestAnimationFrame(onFrame);
+    const layer = session.renderState.baseLayer;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.clearColor(0, 0, 0, mode === "immersive-ar" ? 0 : 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const pose = frame.getViewerPose(space);
+    const hands = {};
+    let stick = false;
+    for (const source of session.inputSources) {
+      if (source.handedness !== "left" && source.handedness !== "right") continue;
+      const hand = hands[source.handedness] = controller(frame, space, source, t);
+      stick = stick || Boolean(hand && hand.stick);
+    }
+    // A thumbstick click stands the drawn arm in front of the viewer again.
+    if (pose) {
+      if (!place || (stick && !placeHeld)) placeAhead(pose);
+      placeHeld = stick;
+      draw(gl, shaders, layer, pose);
+    }
+    const link = directOpen() ? channel : ws;
+    if (link === ws && (!ws || ws.readyState !== WebSocket.OPEN)) return;
+    // A backlog would deliver old poses late: a frame that cannot go out now is dropped.
+    if (link.bufferedAmount > 2048) return;
+    link.send(JSON.stringify({ page: PAGE, stops, stopped: stoppedAt, t, n: performance.now(), rtt: trip,
+                               head: pose ? at(pose.transform) : null, hands }));
+    sent += 1; rateCount += 1;
+  });
+}
+
+setInterval(() => {
+  const now = performance.now();
+  $("sent").textContent = sent;
+  $("path").textContent = directOpen() ? "direct" : (ws && ws.readyState === WebSocket.OPEN ? "socket" : "–");
+  $("trip").textContent = session && trip !== null ? `${Math.round(trip)} ms` : "–";
+  $("rate").textContent = session ? `${Math.round(rateCount * 1000 / (now - rateSince))} Hz` : "–";
+  rateCount = 0; rateSince = now;
+}, 1000);
+
+if (!navigator.xr) {
+  $("link").textContent = "this browser has no WebXR: open the page in the headset's browser";
+} else {
+  $("enter").disabled = false;
+  $("enter").onclick = () => enter().catch((e) => { $("session").textContent = `failed: ${e.message}`; });
+}
+connect();
+</script>
+</body>
+</html>

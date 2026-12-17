@@ -233,6 +233,7 @@ class Readings:
     def __init__(self, name):
         self.spec, self.error, self.phase, self.silent, self.round_trip = ArmSpec(name, None, None), None, "held", 0.0, 0.05
         self.held_since = self.refusing_since = None
+        self.released = False      # a leader with a clutch of its own has let go
 
     def silent_s(self):
         return self.silent
@@ -251,6 +252,15 @@ class Readings:
 
     def round_trip_s(self):
         return self.round_trip
+
+    def idle(self):
+        return self.released
+
+    def stop_asked(self):
+        return False
+
+    def fresh_start(self):
+        pass
 
 
 def watched(*drivers):
@@ -415,3 +425,29 @@ def test_a_leader_that_stops_answering_ends_control_and_refuses_a_new_start(read
     ready.cockpit.message = ""
     ready.start()
     assert not ready.cockpit.engaged and "leader is not answering" in ready.cockpit.message
+
+
+def test_an_arm_whose_clutch_is_released_holds_for_as_long_as_it_likes():
+    arm = Readings("right")
+    arm.released = True
+    cockpit, _, run = watched(arm)
+    run(5.0, "held")
+    assert cockpit.engaged and cockpit.paused_at is None
+    # Each grip has the usual time to show as moving, however long ago control started.
+    arm.released = False
+    run(0.5, "held")
+    assert cockpit.engaged
+    run(1.0, "following")
+    arm.released = True
+    run(3.0, "held")
+    assert cockpit.engaged and cockpit.paused_at is None
+
+
+def test_an_arm_that_does_not_move_after_its_clutch_is_pressed_ends_control():
+    arm = Readings("right")
+    arm.released = True
+    cockpit, _, run = watched(arm)
+    run(3.0, "held")
+    arm.released = False
+    run(1.5, "held")
+    assert not cockpit.engaged and "did not start" in cockpit.message

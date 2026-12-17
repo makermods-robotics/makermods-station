@@ -10,8 +10,9 @@ from typing import Optional, Sequence
 
 MAGIC = b"MMTP"
 VERSION = 2
-COMMAND, STATE = 1, 2
-DEADMAN = 0x01
+COMMAND, STATE, POSE = 1, 2, 3
+DEADMAN = 0x01        # command and pose flag
+LIMITED = 0x01        # state flag: the newest pose target was held back to the arm's reach
 MAC_BYTES = 16
 MAX_DATAGRAM = 1200
 
@@ -20,6 +21,7 @@ PHASES = ("disarmed", "held", "syncing", "following", "fault")
 _HEAD = struct.Struct("!4sBBBB16sQQ")
 _COMMAND = struct.Struct("!QI")
 _STATE = struct.Struct("!BQQI")
+_POSE = struct.Struct("!QI8f")
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,21 @@ class State:
     tau: tuple[float, ...]
     temp: tuple[float, ...]
     age_ms: tuple[int, ...]  # age of each joint's encoder reading, saturating at 65535
+    flags: int = 0
+
+
+@dataclass(frozen=True)
+class PoseCommand:
+    """The operator's hand since its grip was pressed, in the arm's base frame (x forward, z up): the site applies
+    it to the tool pose it measured when that press began."""
+    seq: int
+    sent_us: int
+    deadman: bool
+    echo_state_seq: int
+    press: int
+    move: tuple[float, float, float]           # m
+    turn: tuple[float, float, float, float]    # unit quaternion w, x, y, z, applied on the left of the tool rotation
+    grip: float                                # 0 closed, 1 fully open
 
 
 class Channel:
@@ -55,7 +72,7 @@ class Channel:
             raise ValueError("session id must be 16 bytes and the secret 32")
         self.session_id = session_id
         self._keys = {kind: hashlib.blake2s(session_id, key=secret, person=person).digest()
-                      for kind, person in ((COMMAND, b"mm-cmd"), (STATE, b"mm-state"))}
+                      for kind, person in ((COMMAND, b"mm-cmd"), (STATE, b"mm-state"), (POSE, b"mm-pose"))}
 
     def _mac(self, kind: int, body: bytes) -> bytes:
         return hashlib.blake2s(body, key=self._keys[kind], digest_size=MAC_BYTES).digest()
@@ -89,17 +106,31 @@ class Channel:
         echo, press = _COMMAND.unpack_from(payload)
         return Command(seq, sent_us, bool(flags & DEADMAN), echo, struct.unpack_from(f"!{joints}f", payload, _COMMAND.size), press)
 
+    def seal_pose(self, c: PoseCommand) -> bytes:
+        payload = _POSE.pack(c.echo_state_seq, c.press, *c.move, *c.turn, c.grip)
+        return self._seal(POSE, DEADMAN if c.deadman else 0, 0, c.seq, c.sent_us, payload)
+
+    def open_pose(self, data: bytes) -> Optional[PoseCommand]:
+        opened = self._open(POSE, data)
+        if opened is None:
+            return None
+        _, flags, seq, sent_us, payload = opened
+        if len(payload) != _POSE.size:
+            return None
+        echo, press, *f = _POSE.unpack(payload)
+        return PoseCommand(seq, sent_us, bool(flags & DEADMAN), echo, press, tuple(f[:3]), tuple(f[3:7]), f[7])
+
     def seal_state(self, s: State) -> bytes:
         n = len(s.q)
         payload = (_STATE.pack(PHASES.index(s.phase), s.echo_command_seq, s.echo_sent_us, s.residence_us)
                    + struct.pack(f"!{4 * n}f", *s.q, *s.dq, *s.tau, *s.temp) + struct.pack(f"!{n}H", *s.age_ms))
-        return self._seal(STATE, 0, n, s.seq, s.sent_us, payload)
+        return self._seal(STATE, s.flags, n, s.seq, s.sent_us, payload)
 
     def open_state(self, data: bytes) -> Optional[State]:
         opened = self._open(STATE, data)
         if opened is None:
             return None
-        n, _, seq, sent_us, payload = opened
+        n, flags, seq, sent_us, payload = opened
         if len(payload) != _STATE.size + 18 * n:
             return None
         phase, echo_seq, echo_us, residence = _STATE.unpack_from(payload)
@@ -108,7 +139,7 @@ class Channel:
         f = struct.unpack_from(f"!{4 * n}f", payload, _STATE.size)
         age = struct.unpack_from(f"!{n}H", payload, _STATE.size + 16 * n)
         return State(seq, sent_us, PHASES[phase], echo_seq, echo_us, residence,
-                     f[:n], f[n:2 * n], f[2 * n:3 * n], f[3 * n:], age)
+                     f[:n], f[n:2 * n], f[2 * n:3 * n], f[3 * n:], age, flags)
 
 
 def saturate_ms(ages_s: Sequence[float]) -> tuple[int, ...]:

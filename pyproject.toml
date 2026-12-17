@@ -13,7 +13,8 @@ dependencies = ["websockets>=13", "pyyaml"]   # enough for the mm CLI and Statio
 [project.optional-dependencies]
 # The daemon; maker-arm comes from a checkout of maker-arm-sdk (pip install -e ../maker-arm-sdk).
 daemon = ["maker-arm", "fastapi>=0.110", "uvicorn>=0.29"]
-teleop = ["metal-arm"]   # from a checkout of metal-arm-sdk (pip install -e ../metal-arm-sdk)
+teleop = ["metal-arm @ git+https://github.com/makermods-robotics/metal-arm-sdk@30da0576155d3e9eafda1e70b240398e6d84b7ad"]
+vr = ["aiortc>=1.9"]     # the headset page's direct path; without it its frames use the WebSocket
 dev = ["pytest", "httpx"]
 
 [project.scripts]
@@ -27,7 +28,7 @@ mm-teleop-host = "makermods_station.teleop.host:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-makermods_station = ["web/*", "media/*.html"]
+makermods_station = ["web/*", "media/*.html", "media/models/*/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

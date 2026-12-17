@@ -6,7 +6,7 @@ No I/O and no clock of its own, so every rule is tested with made-up times.
   command, holds the measured pose.
 - After a gap shorter than ``auto_resume_s`` the arm moves again by itself. It goes straight back to following when
   it was following and the leader is no further away than the arm could have followed it during the gap
-  (``resume_window`` plus ``max_velocity`` times the gap); otherwise it goes through the slow sync. After a longer
+  (``resume_window`` plus the gap times ``max_velocity``); otherwise it goes through the slow sync. After a longer
   gap the operator must release the deadman and press it again.
 - A new press always starts with a slow sync to the leader. Presses are numbered, so a press whose release was
   lost on the way is still a new one. The first press must follow a release made on a state of this follower.
@@ -55,6 +55,63 @@ class Action:
     hold: bool = False
 
 
+class JointsTogether:
+    """A speed and acceleration limit for joints that move a tool together: when one joint must slow down, all slow
+    down by the same factor. Limited each by itself (the SDK's SpeedCap), joints that should cancel each other fall
+    out of step, and the tool swings up to 2.5 times as far as the hand. A joint with infinite limits follows its
+    goal exactly and slows no other.
+
+    ``leash``: how far (rad) from the measured pose the goal it is given may be, so that the command does not run
+    away from an arm that cannot follow.
+    ``smooth_s``: time constant of each of the two filters the goal passes. Goals come at the headset's rate, not at the
+    site's, and a joint fast enough to reach each one would stop and start between them."""
+
+    leash = 0.5
+    smooth_s = 0.02
+
+    def __init__(self, start: Sequence[float]):
+        self.position = list(start)
+        self.velocity = [0.0] * len(self.position)
+        self._smoothed = [list(start), list(start)]
+
+    def step(self, goal: Sequence[float], dt: float, max_velocity: Sequence[float],
+             max_acceleration: Sequence[float]) -> list[float]:
+        if dt <= 0:
+            return list(self.position)
+        limited = [i for i, v in enumerate(max_velocity) if math.isfinite(v)]
+        goal, step = list(goal), 1.0 - math.exp(-dt / self.smooth_s)
+        for smoothed in self._smoothed:
+            for i in limited:
+                smoothed[i] += (goal[i] - smoothed[i]) * step
+                goal[i] = smoothed[i]
+        errors = [g - p for g, p in zip(goal, self.position)]
+        rate = 1.0 / dt       # 1/s: every joint goes at this times its error, so all arrive together
+        for i in limited:
+            error, change = abs(errors[i]), max_acceleration[i] * dt
+            if error > 1e-9:
+                # Fastest speed that can still brake to a stop on the goal, counted in whole ticks.
+                braking = 0.5 * (-change + math.sqrt(change * change + 8.0 * error * change / dt))
+                rate = min(rate, min(max_velocity[i], braking) / error)
+        changes = [errors[i] * rate - self.velocity[i] for i in limited]
+        share = min([1.0] + [max_acceleration[i] * dt / abs(c) for i, c in zip(limited, changes) if c])
+        for i, change in zip(limited, changes):
+            error, most, before = errors[i], max_acceleration[i] * dt, self.velocity[i]
+            v = before + change * share
+            # A joint that must brake now to stop on its goal, or that is already past it, does so whatever the
+            # others allow.
+            braking = 0.5 * (-most + math.sqrt(most * most + 8.0 * abs(error) * most / dt))
+            toward = math.copysign(1.0, error)
+            if v * toward > braking:
+                v = toward * max(braking, before * toward - most)
+            elif v * toward < 0:
+                v = toward * max(v * toward, min(0.0, before * toward + most))
+            self.velocity[i] = v
+            self.position[i] += v * dt
+        for i in set(range(len(self.position))) - set(limited):
+            self.position[i], self.velocity[i] = goal[i], 0.0
+        return list(self.position)
+
+
 class Follower:
     def __init__(self, joint_limits: Sequence[tuple[float, float]], limits: Limits, shaper_factory,
                  lead_s: Optional[Sequence[float]] = None, free: Optional[Sequence[bool]] = None):
@@ -86,6 +143,10 @@ class Follower:
         self._last_tick: Optional[float] = None
         self._forgive()
 
+    @property
+    def press(self) -> Optional[int]:
+        return self._press
+
     def _forgive(self) -> None:
         joints = len(self.joint_limits)
         self._error_s = [0.0] * joints
@@ -108,7 +169,7 @@ class Follower:
         # A release only ever stops motion, so it needs no freshness.
         if c.deadman and not fresh:
             return self._refuse("stale_echo")
-        self._expire(received)
+        self.expire(received)
         if self._resumable and self._gap_s is None:
             self._gap_s = received - self._silent_since
         self._goal = [min(hi, max(lo, v)) for v, (lo, hi) in zip(c.q, self.joint_limits)]
@@ -130,7 +191,7 @@ class Follower:
         self.accepted += 1
         return True
 
-    def _expire(self, now: float) -> None:
+    def expire(self, now: float) -> None:
         """Judge the silence before the packet that ends it, or a late tick would never notice the gap."""
         silent = now - self._accepted_at
         if silent > self.limits.hold_after_s and self.phase in ("following", "syncing"):
@@ -168,7 +229,7 @@ class Follower:
             if not all(math.isfinite(v) for v in measured):
                 self.fault("no encoder reading")
             else:
-                self._expire(now)
+                self.expire(now)
                 self._advance(now, measured)
         if self._hold_pending:
             self._hold_pending = False
@@ -226,7 +287,7 @@ class Follower:
     def _move(self, elapsed: float, measured: Sequence[float]) -> Action:
         dt = min(elapsed, self.limits.max_dt)
         speed = min(self.limits.sync_velocity, self.limits.max_velocity) if self.phase == "syncing" else self.limits.max_velocity
-        target = self._shaper.step(self._goal, dt, [math.inf if f else speed for f in self.free],
+        target = self._shaper.step(self._leashed(measured), dt, [math.inf if f else speed for f in self.free],
                                    [math.inf if f else self.limits.max_acceleration for f in self.free])
         if self.phase == "syncing" and self._apart(target, self._goal) <= self.limits.sync_done:
             self.phase = "following"
@@ -234,5 +295,13 @@ class Follower:
             self.fault("the arm is not following: blocked or overloaded")
             self._hold_pending = False
             return Action(hold=True)
-        return Action(target=[min(hi, max(lo, t + v * lead)) for t, v, lead, (lo, hi)
-                              in zip(target, self._shaper.velocity, self.lead_s, self.joint_limits)])
+        command = [min(hi, max(lo, t + v * lead)) for t, v, lead, (lo, hi)
+                   in zip(target, self._shaper.velocity, self.lead_s, self.joint_limits)]
+        return Action(target=command)
+
+    def _leashed(self, measured: Sequence[float]) -> list[float]:
+        """The goal, brought closer along the straight line from the measured pose when it is beyond the leash."""
+        apart, leash = self._apart(self._goal, measured), getattr(self._shaper, "leash", math.inf)
+        if apart <= leash:
+            return self._goal
+        return [g if free else m + (g - m) * leash / apart for g, m, free in zip(self._goal, measured, self.free)]

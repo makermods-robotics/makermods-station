@@ -174,8 +174,8 @@ class SimOperator:
 
     def __init__(self):
         self.latest: Optional[State] = None
-        self.sent = self.presses = 0
-        self.pressed = False
+        self.sent = self.presses = self.stops = 0
+        self.pressed = self.hands = False
         self.rtt_ms: list[float] = []
         self._arrived: Optional[float] = None
 
@@ -186,6 +186,7 @@ class SimDriver(cockpit_mod.Driver):
     def __init__(self, name: str, clock):
         self.spec, self.clock = ArmSpec(name, None, None), clock
         self.op, self.error = SimOperator(), None
+        self._stops = 0
         self.held_since = self.refusing_since = None
         self.renew = threading.Event()
 
