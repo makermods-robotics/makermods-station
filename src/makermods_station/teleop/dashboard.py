@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..client import StationClient, StationError
-from .cockpit import ArmSpec, Cockpit
+from .cockpit import ArmSpec, Cockpit, arm_specs
 
 log = logging.getLogger("makermods_station.teleop.dashboard")
 
@@ -173,28 +173,13 @@ def make_dashboard(arms: list[ArmSpec], cameras: str, camera_token: str, port: i
     return server
 
 
-def arm_spec(text: str, token: Optional[str]) -> ArmSpec:
-    """NAME=HOST[:PORT][,star:SERIAL_PORT]"""
-    name, _, rest = text.partition("=")
-    host, _, leader = rest.partition(",")
-    kind, _, port = leader.partition(":")
-    if not name or not host or (leader and (kind != "star" or not port)):
-        raise ValueError(f"--arm expects NAME=HOST[:PORT][,star:SERIAL_PORT], not {text!r}")
-
-    def star(joints):
-        from .operator import StarSource
-        return StarSource(port, joints)
-
-    return ArmSpec(name, StationClient(host, token, timeout=120.0), star if leader else None)
-
-
 def command(client: StationClient, a) -> int:
     if not a.cameras or not a.camera_token_file:
         print("mm: the dashboard needs --cameras URL and --camera-token-file FILE")
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        arms = [arm_spec(x, client.token) for x in a.arm or [f"arm={client.url}" + (f",{a.leader}" if a.leader else "")]]
+        arms = arm_specs(a.arm or [f"arm={client.url}" + (f",{a.leader}" if a.leader else "")], client.token, a)
     except ValueError as e:
         print(f"mm: {e}")
         return 2

@@ -363,13 +363,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_runs)
     p = add("teleop", help="drive a remote arm with a leader arm: test the link, drive, park, dashboard")
     p.add_argument("action", choices=["test", "drive", "park", "dashboard"])
-    p.add_argument("--leader", help="star:<serial port>")
+    p.add_argument("--leader", help="star:<serial port> or quest3s:<left|right>")
     p.add_argument("--seconds", type=float, help="stop after this long (default: until Ctrl-C)")
-    p.add_argument("--arm", action="append", metavar="NAME=HOST[:PORT][,star:SERIAL_PORT]",
-                   help="dashboard: one arm and the leader that drives it; repeat for a second arm")
-    p.add_argument("--cameras", help="dashboard: the camera sender's URL")
-    p.add_argument("--camera-token-file", help="dashboard: file with the camera sender's token")
+    p.add_argument("--arm", action="append", metavar="NAME=HOST[:PORT][,LEADER]",
+                   help="dashboard, drive: one arm and the leader that drives it; repeat for a second arm")
+    p.add_argument("--cameras", help="dashboard, quest3s: the camera sender's URL")
+    p.add_argument("--camera-token-file", help="dashboard, quest3s: file with the camera sender's token")
     p.add_argument("--port", type=int, default=8720, help="dashboard: local port (default 8720)")
+    p.add_argument("--quest-port", type=int, default=8730, help="quest3s: port of the headset page (default 8730)")
+    p.add_argument("--quest-wifi", metavar="ADDRESS",
+                   help="quest3s: serve the headset page over Wi-Fi with HTTPS at this computer's address (default: USB)")
     p.set_defaults(fn=cmd_teleop)
     return ap
 

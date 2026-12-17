@@ -27,8 +27,10 @@ from typing import Callable, Optional
 from metal_arm.arm import ArmState
 from metal_arm.teleop import SpeedCap
 
-from .control import Follower, Limits
-from .wire import MAX_DATAGRAM, Channel, State, saturate_ms
+from .control import Follower, JointsTogether, Limits
+from .ik import StreamIK, layout
+from .reach import Reach, Solver, ready_pose, valid
+from .wire import LIMITED, MAX_DATAGRAM, Channel, Command, PoseCommand, State, saturate_ms
 
 log = logging.getLogger("makermods_station.teleop.host")
 
@@ -56,15 +58,26 @@ class Refused(Exception):
 
 
 class Session:
-    def __init__(self, follower: Follower):
+    def __init__(self, follower: Follower, reach=None):
         self.id, self.secret = secrets.token_bytes(16), secrets.token_bytes(32)
         self.channel = Channel(self.id, self.secret)
         self.follower = follower
+        self.reach = reach
+        self.press_kind: dict[int, str] = {}     # "joint" or "pose", for the newest presses
+        self.settles_with = 0            # the hand counts again after a command that echoes this state or a newer one
+        self.settling_q: list[float] = []
         self.peer = None
         self.last_heard = time.monotonic()
         self.last_command = None         # (seq, sent_us, received)
         self.state_seq = 0
         self.state_times: dict[int, float] = {}
+
+    def drives_pose(self) -> bool:
+        return self.press_kind.get(self.follower.press) == "pose"
+
+    def echo_age(self, state_seq: int, now: float) -> Optional[float]:
+        sent = self.state_times.get(state_seq)
+        return None if sent is None else now - sent
 
 
 class CsvLog(threading.Thread):
@@ -90,7 +103,7 @@ class CsvLog(threading.Thread):
     def run(self) -> None:
         with open(self.path, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["t_s", "phase"] + [f"{j}_{k}" for j in self.joints for k in ("cmd", "pos", "torque", "temp_c")])
+            w.writerow(["t_s", "phase", "limited"] + [f"{j}_{k}" for j in self.joints for k in ("cmd", "pos", "torque", "temp_c")])
             while (row := self.rows.get()) is not None:
                 w.writerow(row)
 
@@ -119,6 +132,18 @@ class Host:
         self.loop_hz = 0.0
         self.started = self.clock()
         self.log = CsvLog(log_path, self.joints) if log_path else None
+        self.ik = _ik(arm.config)
+        self.solver = Solver(self.ik) if self.ik else None
+        self.ready = [*ready_pose(self.ik), *[None] * (len(self.joints) - self.ik.n)] if self.ik else None
+        self.gripper = next((i for i, j in enumerate(arm.config.joints) if j.name == "gripper"), None)
+        self.grip_open = None
+        if self.gripper is not None:
+            j = arm.config.joints[self.gripper]
+            self.grip_open = j.open_position if j.open_position is not None else j.hi
+        self.skeleton = None
+        if self.ik is not None:
+            self.skeleton = {**layout(self.ik.chain), "model": Path(arm.config.urdf).stem, "gripper": self.gripper,
+                             "gripper_open": self.grip_open}
 
     # ── requests ──
     @property
@@ -126,8 +151,11 @@ class Host:
         return self.arm.state in (ArmState.ENABLED, ArmState.FAULT)
 
     def _follower(self) -> Follower:
-        return Follower([(j.lo, j.hi) for j in self.arm.config.joints], self.limits, SpeedCap, self.lead_s,
+        return Follower([(j.lo, j.hi) for j in self.arm.config.joints], self.limits, self._shaper, self.lead_s,
                         [j.name == "gripper" for j in self.arm.config.joints])
+
+    def _shaper(self, start: list[float]):
+        return JointsTogether(start) if self.session.drives_pose() else SpeedCap(start)
 
     def open_session(self) -> dict:
         with self.lock:
@@ -138,11 +166,12 @@ class Host:
                 raise Refused("torque is coming on for another session")
             if self.torque_on and not self.parking:
                 self.arm.hold_current_position()
-            self.session = s = Session(self._follower())
+            self.session = s = Session(self._follower(), Reach(self.ik, solver=self.solver) if self.ik else None)
         log.info("session opened")
         return {"session": s.id.hex(), "secret": s.secret.hex(), "udp_port": self.udp_port, "joints": self.joints,
                 "limits": [[j.lo, j.hi] for j in self.arm.config.joints], "allow_motion": self.allow_motion,
-                "torque": "on" if self.torque_on else "off", "rate_hz": RATE_HZ}
+                "torque": "on" if self.torque_on else "off", "rate_hz": RATE_HZ, "pose": self.ik is not None,
+                "ready": self.ready, "skeleton": self.skeleton}
 
     def close_session(self, session_id: str) -> dict:
         with self.lock:
@@ -271,13 +300,97 @@ class Host:
             with self.lock:
                 s = self.session
                 c = s.channel.open_command(data) if s is not None else None
+                if c is not None:
+                    self._notice_gap(s, c, now)
+                    c = self._kind(s, c, "joint")
+                elif s is not None and s.reach is not None:
+                    c = self._pose(s, s.channel.open_pose(data), now)
                 if c is None:
                     continue
                 if c.seq > s.follower.last_seq:
                     s.peer, s.last_heard = peer, now
-                sent = s.state_times.get(c.echo_state_seq)
-                if s.follower.receive(c, now, None if sent is None else now - sent):
+                if s.follower.receive(c, now, s.echo_age(c.echo_state_seq, now)):
                     s.last_command = (c.seq, c.sent_us, now)
+
+    def _kind(self, s: Session, c, kind: str):
+        """A press drives joints or a pose, never both: switching needs a new press, which starts a slow sync."""
+        if c.seq <= s.follower.last_seq:
+            return c
+        known = s.press_kind.setdefault(c.press, kind)
+        if c.deadman and known != kind:
+            s.follower._refuse("mode_changed_within_a_press")
+            return None
+        if len(s.press_kind) > 64:
+            s.press_kind.pop(next(iter(s.press_kind)))
+        return c
+
+    def _notice_gap(self, s: Session, c, now: float) -> None:
+        """Commands that a gap delayed arrive after it, and would replay what the hand did in it. One that echoes a
+        state sent after the gap was made after it too."""
+        heard = s.last_command[2] if s.last_command is not None else -math.inf
+        if c.seq > s.follower.last_seq and now - heard > self.limits.hold_after_s:
+            s.settles_with = s.state_seq + 1
+
+    def _pose(self, s: Session, p: Optional[PoseCommand], now: float) -> Optional[Command]:
+        if p is None:
+            return None
+        self._notice_gap(s, p, now)
+        if self._kind(s, p, "pose") is None:
+            return None
+        if not valid(p.move, p.turn, p.grip):
+            s.follower._refuse("bad_pose")
+            return None
+        q, settling = list(self.arm.get_joint_positions()), False
+        if p.seq > s.follower.last_seq:
+            age = s.echo_age(p.echo_state_seq, now)
+            # Only a command the follower takes: one it refuses must not move the anchor either.
+            fresh = age is not None and age <= self.limits.max_echo_age_s
+            if not p.deadman:
+                s.reach.rest()
+            elif fresh:
+                # An arm that holds starts from where it stands also after a gap: the solution at hand is from before
+                # the gap, so the follower could not tell how far the hand has gone since.
+                s.follower.expire(now)
+                if p.press != s.reach.press or s.follower.phase == "held":
+                    s.settling_q = q
+                    s.reach.anchor(p.press, q, p.move, p.turn)
+                elif s.settles_with:
+                    s.reach.anchor(p.press, s.settling_q, p.move, p.turn)
+                s.reach.want(p.press, p.move, p.turn, now)
+                settling = s.settles_with > 0
+                if p.echo_state_seq >= s.settles_with:
+                    s.settles_with = 0
+        if settling:
+            q = list(s.settling_q)
+        if settling or p.press != s.reach.press:
+            return Command(p.seq, p.sent_us, p.deadman, p.echo_state_seq, tuple(q), p.press)
+        if not s.reach.late(now):
+            q[:s.reach.n] = s.reach.joints()
+        elif p.deadman:
+            s.follower.refused["solver_late"] = s.follower.refused.get("solver_late", 0) + 1
+        if self.gripper is not None:
+            q[self.gripper] = min(1.0, max(0.0, p.grip)) * self.grip_open
+        return Command(p.seq, p.sent_us, p.deadman, p.echo_state_seq, tuple(q), p.press)
+
+    def solve(self) -> None:
+        while not self.done.is_set():
+            with self.lock:
+                session = self.session
+            reach = session.reach if session is not None else None
+            try:
+                solved = reach is not None and reach.work(self.arm.get_joint_positions, 0.1)
+            except Exception as e:
+                if self.done.is_set():
+                    return
+                # Without this the thread would end and the arm would stop following with nothing to show for it.
+                with self.lock:
+                    if session.follower.phase != "fault":
+                        log.exception("the reach solver failed")
+                        session.follower.fault(f"the reach solver failed: {e!r}")
+                self.done.wait(0.1)
+                continue
+            if not solved:
+                self.done.wait(0.002 if reach is not None else 0.1)
 
     def _read_idle(self) -> None:
         # Arm.refresh() waits for each motor in turn (57 ms for seven); every reply also carries the status.
@@ -311,6 +424,7 @@ class Host:
         with self.lock:
             s = self.session
             phase = "disarmed" if not self.torque_on or s is None else s.follower.phase
+            limited = s.reach.limited if s is not None and s.drives_pose() else ""
             if s is not None and s.peer is not None:
                 now = self.clock()
                 s.state_seq += 1
@@ -320,14 +434,15 @@ class Host:
                 packet = s.channel.seal_state(State(
                     s.state_seq, int(now * 1e6), phase, seq, sent_us, min(2**32 - 1, int((now - received) * 1e6)),
                     tuple(q), tuple(arm.get_joint_velocities()), tuple(tau), tuple(temp),
-                    saturate_ms([m.feedback_age for m in arm.motors])))
+                    saturate_ms([m.feedback_age for m in arm.motors]),
+                    LIMITED if limited else 0))
                 try:
                     self.sock.sendto(packet, s.peer)
                 except OSError as e:
                     log.debug("state send failed: %s", e)
         if self.log and self.torque_on:
             cmd = arm.get_commanded_positions()
-            row = [f"{self.clock() - self.started:.4f}", phase]
+            row = [f"{self.clock() - self.started:.4f}", phase, limited]
             for i in range(len(q)):
                 row += [f"{cmd[i]:.5f}", f"{q[i]:.5f}", f"{tau[i]:.4f}", f"{temp[i]:.1f}"]
             self.log.put(row)
@@ -350,6 +465,8 @@ class Host:
 
     def run(self) -> None:
         threading.Thread(target=self.receive, daemon=True, name="teleop-udp").start()
+        if self.ik is not None:
+            threading.Thread(target=self.solve, daemon=True, name="teleop-ik").start()
         period, last = 1.0 / RATE_HZ, self.clock()
         window, ticks = last, 0
         while not self.done.is_set():
@@ -374,6 +491,8 @@ class Host:
     def close(self) -> None:
         self.done.set()
         self.sock.close()
+        if self.solver:
+            self.solver.close()
         if self.log:
             self.log.close()
 
@@ -441,6 +560,14 @@ def make_http(host: Host, bind: str, port: int, token: str) -> ThreadingHTTPServ
     server = ThreadingHTTPServer((bind, port), Handler)
     server.daemon_threads = True
     return server
+
+
+def _ik(config):
+    try:
+        return StreamIK.from_config(config)
+    except (ValueError, OSError) as e:
+        log.warning("no pose commands: %s", e)
+        return None
 
 
 def _arm(a):

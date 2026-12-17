@@ -9,8 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from makermods_station.client import StationClient, StationError
-from makermods_station.teleop.cockpit import ArmSpec
-from makermods_station.teleop.dashboard import POLL_TIMEOUT_S, ArmFeed, arm_spec, make_dashboard
+from makermods_station.teleop.cockpit import ArmSpec, arm_spec, arm_specs
+from makermods_station.teleop.dashboard import POLL_TIMEOUT_S, ArmFeed, make_dashboard
 
 
 class FakeSite:
@@ -104,6 +104,10 @@ def test_arm_arguments():
     for bad in ("left", "=h", "left=h,foo:/dev/x", "left=h,star:"):
         with pytest.raises(ValueError):
             arm_spec(bad, "t")
+    assert [s.name for s in arm_specs(["left=h,quest3s:left", "right=i,quest3s:right"], "t")] == ["left", "right"]
+    for second in ("right=i,quest3s:left", "left=i,quest3s:right"):
+        with pytest.raises(ValueError, match="two arms have the same"):
+            arm_specs(["left=h,quest3s:left", second], "t")
 
 
 def test_a_dead_connection_does_not_freeze_the_readings():

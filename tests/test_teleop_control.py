@@ -5,7 +5,7 @@ import pytest
 pytest.importorskip("metal_arm")
 from metal_arm.teleop import SpeedCap
 
-from makermods_station.teleop.control import Follower, Limits
+from makermods_station.teleop.control import Follower, JointsTogether, Limits
 from makermods_station.teleop.wire import Channel, Command, State
 
 DT = 0.01
@@ -366,3 +366,74 @@ def test_the_sync_is_never_faster_than_the_speed_cap():
     b = Bench(Limits(max_velocity=0.05))
     b.run(0.1, [0.5, 0.0], deadman=False)
     assert b.run(1.0, [0.5, 0.0]) <= 0.05 + 1e-9
+
+
+def test_joints_limited_together_keep_their_limits_stop_on_the_goal_and_stay_in_step():
+    start, goal = [0.0, 1.0, -0.5, 0.0], [1.2, 0.7, -0.5, 2.0]
+    shaper, before, dt = JointsTogether(start), [0.0] * 4, 0.01
+    speed, acceleration = [2.0, 2.0, 2.0, math.inf], [8.0, 8.0, 8.0, math.inf]
+    for _ in range(300):
+        at = shaper.step(goal, dt, speed, acceleration)
+        assert at[3] == 2.0                                      # the gripper waits for nobody
+        assert all(abs(v) <= 2.0 + 1e-9 for v in shaper.velocity)
+        assert all(abs(v - b) <= 8.0 * dt + 1e-9 for v, b in zip(shaper.velocity, before))
+        assert (at[0] - start[0]) / (goal[0] - start[0]) == pytest.approx((at[1] - start[1]) / (goal[1] - start[1]))
+        assert at[0] <= goal[0] + 1e-6 and at[2] == -0.5
+        before = list(shaper.velocity)
+    assert at[:2] == pytest.approx(goal[:2], abs=1e-3)
+
+
+def test_a_joint_whose_goal_comes_closer_stops_on_it_whatever_the_others_need():
+    shaper, dt = JointsTogether([0.0, 0.0]), 0.01
+    speed, acceleration = [2.0, 2.0], [8.0, 8.0]
+    for _ in range(60):
+        shaper.step([3.0, 3.0], dt, speed, acceleration)
+    goal = [3.0, shaper.position[1] + shaper.velocity[1] ** 2 / (2 * 8.0) + 0.02]
+    before, furthest = list(shaper.velocity), 0.0
+    for _ in range(200):
+        furthest = max(furthest, shaper.step(goal, dt, speed, acceleration)[1])
+        assert all(abs(v - b) <= 8.0 * dt + 1e-9 for v, b in zip(shaper.velocity, before))
+        before = list(shaper.velocity)
+    assert furthest <= goal[1] + 0.005 and shaper.position == pytest.approx(goal, abs=1e-3)
+
+
+def test_the_command_of_joints_limited_together_stays_near_an_arm_that_lags():
+    follower = Follower([(-3.0, 3.0)] * 3, Limits(max_velocity=3.0, max_acceleration=25.0, sync_velocity=3.0,
+                                                  max_tracking_error=2.0), JointsTogether, free=[False, False, True])
+    now, at, speed, peak = 100.0, 0.1, 0.0, 0.0
+    command = [0.1] * 3
+    for i in range(200):
+        follower.receive(Command(i + 1, 0, i > 5, 1, (2.0, 1.05, 2.0), 0), now, 0.0)
+        now += DT
+        at += 0.04 * (i in (100, 101))                          # stuck, and then it gives way a little
+        target = follower.tick(now, [at, 0.1, 0.1]).target
+        if target is None:
+            continue
+        before, speed = speed, (target[0] - command[0]) / DT
+        assert abs(speed) <= 3.0 + 1e-6 and abs(speed - before) <= 25.0 * DT + 1e-6
+        assert target[0] - at <= JointsTogether.leash + 1e-3 and target[2] == 2.0
+        command, peak = target, max(peak, target[0] - at)
+        if i == 99:
+            assert (target[1] - 0.1) / (target[0] - 0.1) == pytest.approx(0.5, abs=1e-6)
+    assert peak == pytest.approx(JointsTogether.leash, abs=1e-3)
+
+
+@pytest.mark.parametrize("goal", [(0.36, 1.0), (0.19, 0.3)])
+def test_a_joint_that_must_stop_is_not_held_up_by_one_that_turns_round(goal):
+    shaper, dt = JointsTogether([0.0, 0.0]), 0.01
+    for _ in range(12):
+        shaper.step([0.36, -0.36], dt, [3.0, 3.0], [25.0, 25.0])
+    speed, furthest = abs(shaper.velocity[0]), 0.0
+    stops = shaper.position[0] + speed * speed / (2 * 25.0)
+    for _ in range(200):
+        furthest = max(furthest, shaper.step(goal, dt, [3.0, 3.0], [25.0, 25.0])[0])
+    assert furthest <= max(goal[0], stops) + 1e-6 and shaper.position == pytest.approx(goal, abs=1e-3)
+
+
+def test_goals_that_come_slower_than_the_ticks_do_not_stop_and_start_a_fast_joint():
+    shaper, dt, speeds = JointsTogether([0.0, 0.0]), 0.01, []
+    for k in range(200):
+        arrived = int(k * 0.72) / 72        # 72 goals a second from a hand at 1 rad/s, 100 ticks
+        shaper.step([arrived, 0.0], dt, [3.0] * 2, [25.0] * 2)
+        speeds.append(shaper.velocity[0])
+    assert min(speeds[100:]) > 0.8 and max(speeds[100:]) < 1.2

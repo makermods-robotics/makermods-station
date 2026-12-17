@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from ..client import StationClient, StationError
-from .operator import Operator
+from .operator import Operator, warn_of_torque
 
 log = logging.getLogger("makermods_station.teleop.cockpit")
 
@@ -39,6 +39,8 @@ STEADY_S = 0.5
 ROUND_TRIP_S = 0.35        # a press made on a slower link than this would be refused (Limits.max_echo_age_s)
 MAX_OUTAGE_S = 15.0
 WATCH_S = 0.05
+CONNECT_S = 10.0
+STOP_PRESSED = "stop pressed on the leader"
 
 
 @dataclass
@@ -64,6 +66,9 @@ class WatchedSource:
     def close(self) -> None:
         self.source.close()
 
+    def __getattr__(self, name):
+        return getattr(self.source, name)
+
 
 class Driver:
     """One arm's operator session, reconnected until closed."""
@@ -74,6 +79,7 @@ class Driver:
         self.error: Optional[str] = "connecting"
         self.closing, self.renew = threading.Event(), threading.Event()
         self.held_since: Optional[float] = None      # holding although control is engaged
+        self._stops = 0                              # presses of the leader's stop button at the last look
         self.refusing_since: Optional[float] = None  # holding although commands arrive
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"leader-{spec.name}")
         self.thread.start()
@@ -92,7 +98,9 @@ class Driver:
 
     def leader_silent_s(self) -> float:
         op = self.op
-        return 0.0 if op is None else time.monotonic() - op.leader_read_at
+        # A leader with a clutch of its own lets go of it when its readings stop: a controller out of the
+        # headset's sight holds its arm and need not end control of both.
+        return 0.0 if op is None or op.hands else time.monotonic() - op.leader_read_at
 
     def hears_commands(self) -> bool:
         op = self.op
@@ -108,6 +116,24 @@ class Driver:
         op = self.op
         s = op.latest if op is not None else None
         return s is not None and s.echo_command_seq > seq
+
+    def idle(self) -> bool:
+        """The leader's own clutch is released, so this arm holds by design."""
+        op = self.op
+        return op is not None and op.hands and op.idle
+
+    def fresh_start(self) -> None:
+        """What the leader's own clutch or stop button did before control started does not count."""
+        self.stop_asked()
+        if self.op is not None and self.op.hands:
+            self.op.wait_for_neutral()
+
+    def stop_asked(self) -> bool:
+        op = self.op
+        if op is None:
+            return False        # a press in the meantime counts once there is an operator again
+        seen, self._stops = self._stops, op.stops
+        return self._stops > seen
 
     def sent(self) -> int:
         op = self.op
@@ -147,6 +173,8 @@ class Cockpit:
         self.page_seen = self.engaged_at = -1e9
         self.newest: dict[str, int] = {}
         self.moving: set[str] = set()     # arms seen moving since the last start
+        self.released: set[str] = set()   # arms whose leader's own clutch is let go
+        self.gripped_at: dict[str, float] = {}
         self.specs = [s for s in specs if s.source is not None]
         self.paused_at: Optional[float] = None
         self.outage_since: Optional[float] = None    # the first pause since all arms last moved together
@@ -196,6 +224,8 @@ class Cockpit:
             if not self.drivers:
                 self.message = "no leader arm configured"
                 return
+            for d in self.drivers:
+                d.fresh_start()
             self.page, self.page_seen, self.engaged_at = page, self.clock(), self.clock()
             self._forget_stalls()
             self.paused_at = self.outage_since = self.steady_since = None
@@ -212,6 +242,8 @@ class Cockpit:
 
     def _forget_stalls(self) -> None:
         self.moving.clear()
+        self.released.clear()
+        self.gripped_at.clear()
         for d in self.drivers:
             d.held_since = d.refusing_since = None
 
@@ -236,7 +268,9 @@ class Cockpit:
         if now - self.page_seen > PAGE_SILENT_S:
             self.stop("the dashboard page went quiet")
         for d in self.drivers:
-            if d.error:
+            if d.stop_asked():
+                self.stop(f"{d.spec.name}: {STOP_PRESSED}")
+            elif d.error:
                 self.stop(f"{d.spec.name}: {d.error}")
             elif d.phase in ("fault", "disarmed"):
                 self.stop(f"{d.spec.name} stopped following ({d.phase})")
@@ -252,10 +286,18 @@ class Cockpit:
         for d in self.drivers:
             if self.paused_at is not None or not self.engaged:
                 return
+            if d.idle():
+                self.released.add(d.spec.name)
+            elif d.spec.name in self.released:
+                self.released.discard(d.spec.name)
+                self.gripped_at[d.spec.name] = now
             if d.silent_s() > RIDE_S:
                 self._pause(now, f"{d.spec.name}: link lost")
             elif d.silent_s() > STALE_S:
                 continue
+            elif d.idle():
+                self.moving.discard(d.spec.name)
+                d.held_since = d.refusing_since = None
             elif d.phase in ("syncing", "following"):
                 self.moving.add(d.spec.name)
                 d.held_since = d.refusing_since = None
@@ -266,12 +308,14 @@ class Cockpit:
                     self._pause(now, f"{d.spec.name}: holding, it needs a new press")
                 elif now - d.held_since > RIDE_S:
                     self._pause(now, f"{d.spec.name}: holding, commands did not arrive")
-            elif now - self.engaged_at > ENGAGE_GRACE_S:
+            elif now - max(self.engaged_at, self.gripped_at.get(d.spec.name, self.engaged_at)) > ENGAGE_GRACE_S:
+                # An arm with a clutch has the same time to show as moving from each grip.
                 if self.outage_since is None:
                     self.stop(f"{d.spec.name} did not start ({d.phase})")
                 else:
                     self._pause(now, f"{d.spec.name}: did not start again")
-        if self.paused_at is None and all(d.silent_s() <= STALE_S and d.phase in ("syncing", "following") for d in self.drivers):
+        if self.paused_at is None and all(d.silent_s() <= STALE_S and (d.idle() or d.phase in ("syncing", "following"))
+                                          for d in self.drivers):
             self.outage_since = None
 
     def _pause(self, now: float, reason: str) -> None:
@@ -354,3 +398,81 @@ class Cockpit:
         self.done.set()
         for d in self.drivers:
             d.close()
+
+
+def arm_spec(text: str, token: Optional[str], a=None) -> ArmSpec:
+    """NAME=HOST[:PORT][,star:SERIAL_PORT|,quest3s:left|right]"""
+    from .operator import leader as open_leader
+    name, _, rest = text.partition("=")
+    host, _, leader = rest.partition(",")
+    if not name or not host:
+        raise ValueError(f"--arm expects NAME=HOST[:PORT][,LEADER], not {text!r}")
+    return ArmSpec(name, StationClient(host, token, timeout=120.0), open_leader(leader, a) if leader else None)
+
+
+def arm_specs(texts: list[str], token: Optional[str], a=None) -> list[ArmSpec]:
+    specs = [arm_spec(x, token, a) for x in texts]
+    leaders = [x.split(",", 1)[1] for x in texts if "," in x]
+    for what, values in (("name", [s.name for s in specs]), ("leader", leaders)):
+        twice = sorted({v for v in values if values.count(v) > 1})
+        if twice:
+            raise ValueError(f"two arms have the same {what}: {', '.join(twice)}")
+    return specs
+
+
+def drive(token: Optional[str], a) -> int:
+    """`mm teleop drive --arm ... --arm ...`: several arms from this terminal, each with a leader that has a clutch
+    of its own. This loop stands in for the dashboard page: control stops when it does."""
+    specs = arm_specs(a.arm, token, a)
+    if not all(s.source is not None and s.source.hands for s in specs):
+        raise ValueError("drive --arm needs a quest3s leader for every arm; leader arms are driven from the dashboard")
+    if input("Torque will come ON for every arm. Has someone on site confirmed the area is clear, with a hand on the "
+             "e-stop? Type 'clear': ").strip() != "clear":
+        return 1
+    cockpit = Cockpit(specs)
+    terminal, started = "terminal", False
+
+    def wait(ready: Callable[[Driver], bool]) -> bool:
+        end = time.monotonic() + CONNECT_S
+        while not all(ready(d) for d in cockpit.drivers):
+            if time.monotonic() > end:
+                return False
+            time.sleep(WATCH_S)
+        return True
+
+    def lines() -> str:
+        return "\n".join(f"{d.spec.name:<8} {d.phase or d.error or 'connecting':<10} "
+                         f"rtt {d.round_trip_s() * 1e3:.0f} ms  {d.op.source.status() if d.op else ''}"
+                         for d in cockpit.drivers)
+
+    try:
+        if not wait(lambda d: d.phase is not None):
+            print("\n".join(f"mm: {d.spec.name}: {d.error or 'no reply'}" for d in cockpit.drivers if d.phase is None))
+            return 1
+        cockpit.torque_on(True)
+        if not wait(lambda d: d.phase == "held"):
+            print(f"mm: {cockpit.snapshot()['message']}")
+            return 1
+        cockpit.start(terminal, 1)
+        if not cockpit.snapshot()["engaged"]:
+            print(f"mm: {cockpit.snapshot()['message']}")
+            return 1
+        started = True
+        print("Hold a grip to move its arm. B, Y or Ctrl-C ends control of every arm, with the arms holding.", flush=True)
+        end = math.inf if a.seconds is None else time.monotonic() + a.seconds
+        report = time.monotonic() + 1.0
+        while cockpit.snapshot()["engaged"] and time.monotonic() < end:
+            cockpit.seen(terminal)
+            if time.monotonic() >= report:
+                report += 1.0
+                print(lines(), flush=True)
+            time.sleep(WATCH_S)
+        message = cockpit.snapshot()["message"]
+        print(f"control ended: {message or 'time is up'}", flush=True)
+        return 0 if not message or message.endswith(STOP_PRESSED) else 1
+    except KeyboardInterrupt:
+        return 0 if started else 1
+    finally:
+        cockpit.close()
+        for s in specs:
+            warn_of_torque(s.name, s.client)

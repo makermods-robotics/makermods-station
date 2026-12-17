@@ -254,7 +254,7 @@ point staying above its rest height. The gripper holds.
 
 A leader arm on one computer drives a Metal Arm on another over UDP. `mm-teleop-host` runs at the
 site and is the only process on that arm's CAN adapter; it is separate from the worker and API
-above. Both computers need this package and `metal-arm-sdk`.
+above. Both computers need this package with the `teleop` extra, which installs `metal-arm-sdk`.
 
 ```bash
 # site: encoders only; add --allow-motion to let the operator turn torque on
@@ -308,10 +308,82 @@ mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token \
 UDP packets are defined in `teleop/wire.py`: absolute joint targets in, encoder positions,
 velocities, torques, temperatures and reading ages out, both at 100 Hz and both with a keyed MAC.
 
+### VR leader (quest3s)
+
+A Meta Quest 3S drives the tool instead of the joints. The headset runs a WebXR page in its own browser, so nothing
+is installed on it; the page and its WebSocket are served by `mm` on the operator computer (macOS, Windows or
+Linux). Over USB, with Developer Mode on and USB debugging allowed in the headset, `mm` runs
+`adb reverse tcp:8730 tcp:8730` and prints the address to open in the headset's browser.
+
+```bash
+mm teleop drive --leader quest3s:right                  # the grip is the deadman; Ctrl-C ends with the arm holding
+mm teleop dashboard --cameras http://<site>:8710 --camera-token-file token --arm right=<site>:8700,quest3s:right
+mm teleop drive --leader quest3s:right --quest-wifi <this computer's address>   # HTTPS over Wi-Fi instead of USB
+mm teleop drive --arm left=<site>:8700,quest3s:left --arm right=<site>:8701,quest3s:right \
+  --cameras http://<site>:8710 --camera-token-file token                            # both arms, with the cameras
+```
+
+- **Hold the grip to move the tool with the hand**, from wherever it is when the grip goes down (a clutch: let go,
+  move the hand back, grip again). Directions are the operator's: ahead is where they faced when they gripped.
+- **The trigger closes the gripper.** **Hold A or X** to drive the joints to the ready pose: the
+  tool 20 cm above rest and 10 cm ahead of it, looking 35° down. Letting go holds. **B or Y** ends control of every
+  arm: `drive` exits and the dashboard stops.
+  Torque on, start and park stay on the operator computer.
+- **The site solves the joints** (`teleop/reach.py` and `teleop/ik.py`, in their own process). Each packet
+  carries the hand's motion since the press; at a new press the site anchors it to the tool pose it measures, so
+  the operator needs no robot model. Every deadman, hold, sync, speed and fault rule above applies unchanged.
+- **The joints slow down together.** Where one joint meets the speed or acceleration limit, all slow down by the same
+  factor, so the tool falls behind the hand but stays on its way. Joint targets keep the limit of each joint alone.
+  The defaults suit a leader arm; a hand is faster, so start the site with more, such as `--max-velocity 3
+  --max-acceleration 25 --damping-lead`. At such limits the arm also follows every stall of the link: check that the
+  round trip stays even. The site smooths a hand's joint goal by about 40 ms.
+- **The target may lead the arm by 25 cm and 1 rad.** Beyond that the excess is dropped, so the hand coming back
+  moves the arm back at once, and the controller buzzes: the hand is too fast for the arm. The site's `--log` names
+  what held the target back in its `limited` column: `distance`, `turn` or `folded`.
+- **A folded arm does not swing for a sideways move.** With the wrist within 10 cm of the shoulder's axis, a few
+  centimetres sideways would turn the shoulder and wrist tens of degrees against each other, so there the shoulder
+  may turn about 0.1 rad: the arm stays put and the controller buzzes. Hold A for the ready pose first, or lead
+  the tool up and ahead.
+- **The arm holds** when the grip is released, when the page sends no frame for 0.2 s, when its WebSocket drops,
+  or when the controller jumps further than a hand can between two frames. Gripping again starts a new press.
+  Taking the headset off does not end control: the arms hold, and go on from a new grip.
+  After a gap on the way to the site, longer than its hold time, the arm goes on from where it stands: what the hand
+  did in the gap, and until the site hears a command made after it, is not made up.
+- **What is already held moves nothing.** When control starts, and after a controller was out of sight for more than
+  a second, the grip and A or X must be let go once before they count.
+- **The page draws the arms as they stand**, side by side in front of the operator, from the layout the site sends when
+  the session opens and the joints of each state packet. The outline under an arm is green while it follows, amber
+  while it syncs, orange while the target is held back, and red when no arm is sent (the operator command ended, or the
+  site is too old to send its layout). `media/models/<urdf name>/` holds the meshes; an arm without any is drawn as
+  bars. A thumbstick click places everything in front of the operator again.
+- **The page shows the cameras** of `--cameras` behind the arms, one with `left` or `right` in its name on that side.
+  The video comes straight from the camera sender, which has one viewer at a time. A red frame means its picture has
+  stopped. `drive` prints what the headset sends once a second.
+- **The page that sends frames holds the link.** A second tab that only sits open does not take it; a page whose
+  link another took says so and stays off until it is reloaded.
+- **Over USB the frames stay on the cable**, on the page's WebSocket. Only the cameras' video needs the headset's Wi-Fi.
+- **Over Wi-Fi the frames take a direct path when one opens.** With `pip install 'makermods-station[vr]'` (aiortc) the page offers
+  a WebRTC data channel over its WebSocket, and the frames, the drawn arm and the buzz travel on it: each message
+  is one packet, never resent and in no order, so a lost packet does not stall the ones behind it, and a frame
+  that arrives after a newer one is dropped. No server takes part, so the headset and the computer running `mm`
+  must be able to reach each other (one network), and an offer may only name the address its WebSocket came from.
+  When no path opens, or it goes, the page uses its WebSocket and offers again. The page shows the path in use and
+  the round trip of a frame; `drive` prints both.
+- **A lost frame cannot hide a release or a stop.** Every frame also says when the grip was last let go and how often
+  B or Y went down, so a release and a new grip inside lost frames is still a new press, and a short B still ends
+  control, also one pressed while the page was not linked.
+- **`drive` can run on the site computer**, next to `mm-teleop-host`, with `--quest-wifi <the site computer's
+  address>`: the headset then talks to the site computer and no other computer is in the path.
+- **A solver error on the site is a fault:** the arm holds and the session names it. A solver more than 0.1 s behind
+  the hand stops the arm until it has caught up.
+- Over Wi-Fi the page needs HTTPS: `--quest-wifi` makes a self-signed certificate with `openssl` in
+  `~/.config/makermods-station/quest/`, which the headset's browser asks to accept once.
+
 ### Cameras during teleoperation
 
-`python -m makermods_station.media` sends USB cameras to one browser over WebRTC with hardware H.264,
-in its own process. It runs on a Jetson with the system Python (it needs only `gi` and GStreamer).
+`python -m makermods_station.media` sends USB cameras to one browser over WebRTC as H.264, in its own
+process. It runs on a Jetson with the system Python (it needs only `gi` and GStreamer). A module without
+an H.264 encoder, such as the Orin Nano, encodes in software: about 40% of a core per camera.
 
 ```bash
 PYTHONPATH=src /usr/bin/python3 -m makermods_station.media --bind <tailnet address> --token-file token \
