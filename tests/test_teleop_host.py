@@ -97,6 +97,17 @@ def test_a_wrong_token_is_refused(site):
     assert e.value.status == 401
 
 
+def test_a_host_that_is_exiting_does_not_turn_torque_on(site):
+    d = Driver(site)
+    d.start()
+    site.host.exit_asked = True
+    assert until(site.host.done.is_set)
+    with pytest.raises(StationError) as e:
+        d.enable()
+    assert e.value.status == 409 and "shutting down" in e.value.message
+    assert not site.host.torque_on and site.arm.state is ArmState.CONNECTED
+
+
 def test_a_read_only_host_streams_encoders_and_never_enables():
     s = Site(allow_motion=False)
     try:

@@ -17,7 +17,7 @@ robot:
   type: maker_arm
   profile: maker_arm_pro     # Maker Arm Pro (RS10P on J2/J3); maker_arm_v1 for the Maker Arm
   backend: gs_usb            # mock (the default without a config file): simulated motors
-  port: gs_usb:0027002E4146570520313238
+  port: gs_usb:<adapter serial>   # listed by `maker-arm ports`
   # A run starts only from the folded rest pose (shoulder_lift, elbow_flex, wrist_flex, wrist_yaw at 0,
   # within rest_tolerance_deg); rest_pose_deg: {joint: deg, ...} sets another supported pose.
   rest_tolerance_deg: 5
@@ -37,8 +37,7 @@ stall:
   persistence_s: 0.5
   exclude: [gripper]
 
-# Cameras by USB port (the two KD-USB cameras have identical by-id names). On this rig the port-4
-# camera is on the Maker Arm's gripper; the port-2 camera sees both arms, the Maker Arm on the right.
+# Cameras by USB port (/dev/v4l/by-path): identical cameras have identical by-id names.
 cameras:
   - id: wrist
     name: Maker Arm wrist

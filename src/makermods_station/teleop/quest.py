@@ -62,14 +62,14 @@ REPLACED = 4001            # close code for a page whose link another page took:
 class CameraSender:
     """The signalling of the site's camera sender (``makermods_station.media``)."""
 
-    def __init__(self, url: str, token: str):
-        self.url, self.token = url.rstrip("/"), token
+    def __init__(self, url: str, token: str, open_url=urllib.request.urlopen):
+        self.url, self.token, self.open_url = url.rstrip("/"), token, open_url
 
     def _call(self, path: str, body: Optional[dict] = None) -> dict:
         request = urllib.request.Request(self.url + path, data=None if body is None else json.dumps(body).encode(),
                                          headers={"Authorization": f"Bearer {self.token}",
                                                   "Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=CAMERAS_TIMEOUT_S) as response:
+        with self.open_url(request, timeout=CAMERAS_TIMEOUT_S) as response:
             return json.loads(response.read())
 
     def names(self) -> list[str]:
@@ -515,8 +515,8 @@ _links_lock = threading.Lock()
 
 
 def shared_link(bind: str = "127.0.0.1", port: int = DEFAULT_PORT, cert: Optional[Path] = None,
-                key: Optional[Path] = None, cameras: Optional[CameraSender] = None) -> QuestLink:
-    """One page and socket for both hands of the headset."""
+                key: Optional[Path] = None, cameras: Optional[CameraSender] = None, open_page: bool = False) -> QuestLink:
+    """One page and socket for both hands of the headset. ``open_page``: over USB, also open it in the headset."""
     with _links_lock:
         if (bind, port) not in _links:
             context = None
@@ -527,9 +527,11 @@ def shared_link(bind: str = "127.0.0.1", port: int = DEFAULT_PORT, cert: Optiona
             # adb forwards TCP only: a direct path would leave the cable for the Wi-Fi.
             link = _links[(bind, port)] = QuestLink(bind, port, context, saved_token(), direct=context is not None,
                                                     cameras=cameras)
-            if context is None:
-                reverse_over_usb(link.port)
-            print(f"Open in the headset's browser: {link.url('localhost' if context is None else bind)}", flush=True)
+            url = link.url("localhost" if context is None else bind)
+            if context is None and reverse_over_usb(link.port) and open_page and open_in_headset(url):
+                print("The page is open in the headset's browser: put the headset on.", flush=True)
+            else:
+                print(f"Open in the headset's browser: {url}", flush=True)
         return _links[(bind, port)]
 
 
@@ -550,10 +552,12 @@ def link_for(a) -> QuestLink:
     address = getattr(a, "quest_wifi", None)
     cameras = None
     # The sender has one viewer at a time, and with the dashboard that is the dashboard's page.
-    if getattr(a, "cameras", None) and getattr(a, "camera_token_file", None) and a.action != "dashboard":
-        cameras = CameraSender(a.cameras, Path(a.camera_token_file).read_text().strip())
+    token, token_file = getattr(a, "camera_token", None), getattr(a, "camera_token_file", None)
+    if getattr(a, "cameras", None) and (token or token_file) and a.action != "dashboard":
+        cameras = CameraSender(a.cameras, token or Path(token_file).read_text().strip(),
+                               getattr(a, "open_url", None) or urllib.request.urlopen)
     if not address:
-        return shared_link("127.0.0.1", port, cameras=cameras)
+        return shared_link("127.0.0.1", port, cameras=cameras, open_page=getattr(a, "open_in_headset", False))
     folder = Path.home() / ".config" / "makermods-station" / "quest"
     cert, key = folder / f"{address}.crt", folder / f"{address}.key"
     if not (cert.exists() and key.exists()):
@@ -572,6 +576,19 @@ def reverse_over_usb(port: int) -> bool:
         log.warning("adb reverse failed: %s", (done.stderr or done.stdout).strip())
         return False
     return True
+
+
+def open_in_headset(url: str) -> bool:
+    """Open the page in the headset's own browser over adb: typing an address with a controller is slow."""
+    adb = shutil.which("adb")
+    if adb is None:
+        return False
+    try:
+        done = subprocess.run([adb, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{url}'",
+                               "com.oculus.browser"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and "Error" not in done.stdout + done.stderr
 
 
 def make_certificate(cert: Path, key: Path, address: str) -> None:

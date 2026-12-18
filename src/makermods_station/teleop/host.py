@@ -43,6 +43,7 @@ MAX_TEMP_C = 70.0
 HANDLED_MOVE = math.radians(0.5)
 HANDLED_QUIET_S = 10.0                   # torque stays off this long after someone moved the arm by hand
 SESSION_SILENT_S = 2.0                   # a quieter session than this may be replaced
+NOT_READY = 75                           # exit status (EX_TEMPFAIL): torque never came on, so starting again is safe
 
 
 def damping_lead(joints) -> list[float]:
@@ -191,6 +192,8 @@ class Host:
         if not confirm_clear:
             raise Refused("confirm_clear is required: confirm that nobody is near the arm", 422)
         with self.lifecycle:
+            if self.done.is_set():
+                raise Refused("the host is shutting down")
             # From the session check on, the session stays (see close_session) and the control tick stands by. The
             # SDK reports torque on before enable() returns: until the new follower is in place, the tick must not
             # act on what the old one was sent while torque was off.
@@ -599,9 +602,18 @@ def main(argv=None) -> int:
         ap.error("the token must have at least 24 characters")
     limits = Limits(max_velocity=a.max_velocity, max_acceleration=a.max_acceleration, hold_after_s=a.hold_after)
     arm = _arm(a)
-    arm.connect()
-    host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log, a.damping_lead)
-    server = make_http(host, a.bind, a.port, token)
+    try:
+        arm.connect()
+    except Exception as e:
+        log.error("the arm did not connect: %s", e)
+        return NOT_READY
+    try:
+        host = Host(arm, a.bind, a.port, limits, a.allow_motion, a.log, a.damping_lead)
+        server = make_http(host, a.bind, a.port, token)
+    except OSError as e:
+        log.error("%s:%d cannot be used: %s", a.bind, a.port, e)
+        arm.disconnect()
+        return NOT_READY
     threading.Thread(target=server.serve_forever, daemon=True, name="teleop-http").start()
 
     def on_signal(signum, _frame):

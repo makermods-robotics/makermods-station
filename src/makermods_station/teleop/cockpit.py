@@ -426,9 +426,22 @@ def drive(token: Optional[str], a) -> int:
     specs = arm_specs(a.arm, token, a)
     if not all(s.source is not None and s.source.hands for s in specs):
         raise ValueError("drive --arm needs a quest3s leader for every arm; leader arms are driven from the dashboard")
-    if input("Torque will come ON for every arm. Has someone on site confirmed the area is clear, with a hand on the "
-             "e-stop? Type 'clear': ").strip() != "clear":
+    if not confirm_clear():
         return 1
+    try:
+        return control(specs, a.seconds)
+    finally:
+        for s in specs:
+            warn_of_torque(s.name, s.client)
+
+
+def confirm_clear() -> bool:
+    return input("Torque will come ON for every arm. Has someone on site confirmed the area is clear, with a hand on "
+                 "the e-stop? Type 'clear': ").strip() == "clear"
+
+
+def control(specs: list[ArmSpec], seconds: Optional[float] = None) -> int:
+    """Torque on, then control until a stop. The arms hold, with torque on, when it returns."""
     cockpit = Cockpit(specs)
     terminal, started = "terminal", False
 
@@ -459,7 +472,7 @@ def drive(token: Optional[str], a) -> int:
             return 1
         started = True
         print("Hold a grip to move its arm. B, Y or Ctrl-C ends control of every arm, with the arms holding.", flush=True)
-        end = math.inf if a.seconds is None else time.monotonic() + a.seconds
+        end = math.inf if seconds is None else time.monotonic() + seconds
         report = time.monotonic() + 1.0
         while cockpit.snapshot()["engaged"] and time.monotonic() < end:
             cockpit.seen(terminal)
@@ -474,5 +487,3 @@ def drive(token: Optional[str], a) -> int:
         return 0 if started else 1
     finally:
         cockpit.close()
-        for s in specs:
-            warn_of_torque(s.name, s.client)
