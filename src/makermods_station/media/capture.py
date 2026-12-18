@@ -27,7 +27,7 @@ nvv4l2decoder mjpeg=1 ! nvvidconv ! video/x-raw(memory:NVMM),format=NV12
     num-B-Frames=0 num-Ref-Frames=1 insert-sps-pps=true iframeinterval=100000 idrinterval=100000
     maxperf-enable=true vbv-size={{vbv}}
 """
-# Some Jetson modules, such as the Orin Nano, have no H.264 encoder. About 30% of a core per camera there.
+# Some Jetson modules, such as the Orin Nano, have no H.264 encoder.
 SOFTWARE = f"""
 jpegdec ! videoconvert ! video/x-raw,format=I420
 ! {LEAKY_QUEUE} ! x264enc name=encoder bitrate={{kilobits}} tune=zerolatency speed-preset=ultrafast threads=1

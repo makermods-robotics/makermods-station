@@ -4,7 +4,7 @@ A scripted leader lifts each arm to a hover pose and swings every actuator by 10
 their hosts every packet waits as long as pings between an operator and a site on Starlink waited, and is lost where
 they were lost. The motors trail their commands by what the real arm trailed in the same session.
 
-The first test runs in simulated time, so its numbers are the same on every computer: the follower, the cockpit and
+The first replay runs in simulated time, so its numbers are the same on every computer: the follower, the cockpit and
 the wire types are the real ones, the host's and the operator's loops are repeated here. The last test sends the same
 replay through the real processes in real time, on request:
 

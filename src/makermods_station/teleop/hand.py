@@ -75,7 +75,7 @@ def heading(head: Sequence[float]) -> float:
 @dataclass(frozen=True)
 class HandReading:
     """One reading of a source that drives the tool. ``mode``: "pose" moves the tool with the hand, "ready" the joints
-    to the site's ready pose, None holds. ``clutch`` counts the source's own presses: a new one re-anchors.
+    to the host's ready pose, None holds. ``clutch`` counts the source's own presses: a new one re-anchors.
     ``position`` and ``orientation`` in the arm's axes; ``facing`` the operator's yaw (rad); ``grip`` 0 closed to
     1 open. ``at``: when it arrived (time.monotonic). ``held``: a button that moves the arm or ends control is
     down."""

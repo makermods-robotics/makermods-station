@@ -567,7 +567,6 @@ async function enter() {
       const hand = hands[source.handedness] = controller(frame, space, source, t);
       stick = stick || Boolean(hand && hand.stick);
     }
-    // A thumbstick click stands the drawn arm in front of the viewer again.
     if (pose) {
       if (!place || (stick && !placeHeld)) placeAhead(pose);
       placeHeld = stick;

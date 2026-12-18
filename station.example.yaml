@@ -1,7 +1,7 @@
 # makermods-station configuration. Copy to station.yaml and adjust.
 station:
   host: 127.0.0.1            # 0.0.0.0 for LAN and tailnet: then a token is required
-  port: 8700
+  port: 8700                 # the teleoperation service also starts at 8700: change one where both run
   token: null                # "Authorization: Bearer <token>"; or token_file: a file holding it
   data_dir: ~/.local/share/makermods-station   # runs/ and trajectories/
   loop_hz: 100               # worker loop: trajectory feed, stop checks, state publish
@@ -37,17 +37,17 @@ stall:
   persistence_s: 0.5
   exclude: [gripper]
 
-# Cameras by USB port (/dev/v4l/by-path): identical cameras have identical by-id names.
+# Cameras by USB port (/dev/v4l/by-path, listed by `maker-arm ports`): identical cameras have identical by-id names.
 cameras:
   - id: wrist
-    name: Maker Arm wrist
-    device: /dev/v4l/by-path/platform-141e0000.pcie-pci-0007:01:00.0-usb-0:4:1.0-video-index0
+    name: Wrist
+    device: /dev/v4l/by-path/<wrist camera>-video-index0
     width: 640
     height: 480
     fps: 30
   - id: scene
-    name: Scene (both arms)
-    device: /dev/v4l/by-path/platform-141e0000.pcie-pci-0007:01:00.0-usb-0:2:1.0-video-index0
+    name: Scene
+    device: /dev/v4l/by-path/<scene camera>-video-index0
     width: 640
     height: 480
     fps: 30

@@ -1,4 +1,4 @@
-"""Where an arm's joints and tool are, from the layout its site sends when a session opens and the joint angles of a
+"""Where an arm's joints and tool are, from the layout its host sends when a session opens and the joint angles of a
 state packet. For drawing the arm on the operator's side, which has no model of its own."""
 
 from __future__ import annotations

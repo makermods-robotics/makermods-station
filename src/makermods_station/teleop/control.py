@@ -1,4 +1,4 @@
-"""The site's decision, every control tick: follow the operator's target, or hold.
+"""The host's decision, every control tick: follow the operator's target, or hold.
 
 No I/O and no clock of its own, so every rule is tested with made-up times.
 
@@ -64,7 +64,7 @@ class JointsTogether:
     ``leash``: how far (rad) from the measured pose the goal it is given may be, so that the command does not run
     away from an arm that cannot follow.
     ``smooth_s``: time constant of each of the two filters the goal passes. Goals come at the headset's rate, not at the
-    site's, and a joint fast enough to reach each one would stop and start between them."""
+    host's, and a joint fast enough to reach each one would stop and start between them."""
 
     leash = 0.5
     smooth_s = 0.02

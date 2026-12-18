@@ -52,7 +52,7 @@ class State:
 
 @dataclass(frozen=True)
 class PoseCommand:
-    """The operator's hand since its grip was pressed, in the arm's base frame (x forward, z up): the site applies
+    """The operator's hand since its grip was pressed, in the arm's base frame (x forward, z up): the host applies
     it to the tool pose it measured when that press began."""
     seq: int
     sent_us: int
