@@ -27,8 +27,8 @@ Other causes: a weak Wi-Fi signal at either end, or a Tailscale connection that 
 - **`adb` is not installed.** See [Setup](setup.md).
 - **The page did not open by itself.** `mm drive` prints its address: open it in the headset's browser. Over USB it
   starts with `http://localhost:8730/`.
-- **The page shows no arms, or a red outline.** `mm drive` is not running, or has ended. Run it again and reload
-  the page.
+- **The page shows a red outline with no arm on it.** `mm drive` is not running, or has ended. Run it again and
+  reload the page.
 - **No camera views.** The video comes over the headset's Wi-Fi from the robot computer: the headset must be on a
   network that reaches it. `mm check` shows whether each camera is `live`.
 
@@ -45,8 +45,8 @@ Other causes: a weak Wi-Fi signal at either end, or a Tailscale connection that 
 
 - **An arm shows `waiting for the arm`.** Its motors are unpowered or its adapter is unplugged. The service tries
   again every few seconds; power the arm and wait.
-- **An arm shows `not running`.** Its program ended after holding torque and is not restarted by itself. Check the
-  arm, read `mm host logs`, then `mm host start`.
+- **An arm shows `ended: ...` or `stopped`.** Its program is not running. Only a program that never reached its
+  arm is started again by itself. Check the arm, read `mm host logs`, then `mm host start`.
 - **Another program needs the arms** (the SDK's commands, a recording). `mm host stop`, and `mm host start`
   afterwards.
 - **`still running: makermods-teleop-arm@...`** after `mm host stop`. That arm's program holds torque and stays
@@ -56,9 +56,9 @@ Other causes: a weak Wi-Fi signal at either end, or a Tailscale connection that 
 - **`not every motor has confirmed torque off`.** The arm may be held where it stands by torque the service does
   not control, for example after its program was killed and started again. Do not cut its power unsupported:
   `mm host stop`, then `metal-arm rest --arm NAME` brings it to rest.
-- **`mm host run is running on this computer`.** Setup does not change the configuration under a running
+- **`` `mm host run` is running on this computer ``.** Setup does not change the configuration under a running
   `mm host run`: park the arms and stop it with Ctrl-C first.
-- **The service is gone after a reboot.** It starts when its user logs in, unless lingering is on:
+- **The service is gone after a reboot.** Without lingering it starts only when its user logs in:
   `sudo loginctl enable-linger $USER`, then `mm host start`.
 - **A camera shows `unplugged`.** It is named by USB socket: plug it back into the same one, or run `mm host setup`
   again.

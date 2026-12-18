@@ -201,7 +201,8 @@ class SdkArm:
 
     @property
     def enable_pose(self) -> Optional[list[float]]:
-        """The pose the SDK measured when torque last came on (rad), or None."""
+        """The SDK's return target set when torque last came on (rad): the measured pose, with the
+        weight-carrying joints pressed slightly toward the support when near it. None before that."""
         pose = self.arm.rest_pose
         return list(pose) if pose is not None else None
 

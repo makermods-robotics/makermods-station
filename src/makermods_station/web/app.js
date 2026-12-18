@@ -402,7 +402,7 @@ async function loadCameras() {
         const el = box.children[i] && box.children[i].querySelector(".fps");
         if (el) el.textContent = c.error ? c.error : c.active ? `${c.fps.toFixed(0)} fps` : "";
       });
-    } catch { /* ignore */ }
+    } catch { }
   }, 5000);
 }
 

@@ -10,34 +10,44 @@ private network works with `mm host setup --address`.
 
 - **Tailscale**, signed in.
 - **[uv](https://docs.astral.sh/uv/getting-started/installation/)**, which installs the software with its own Python.
-- **The arms described once** in the arm SDK's rig file, which says which CAN adapter is which arm. It is made
-  after the install below, with the arms powered and plugged in:
-
-  ```bash
-  metal-arm ports                                        # the adapters and their serial numbers
-  metal-arm rig set-arm left --port gs_usb:<serial>
-  metal-arm rig set-arm right --port gs_usb:<serial>
-  metal-arm rig show
-  ```
-
-  `metal-arm identify --assign` can find out which adapter is which arm by wiggling each gripper in front of the
-  cameras. The adapters need USB permission (a udev rule) and libusb: see the
+- **USB permission for the arms' CAN adapters** (a udev rule) and libusb: see the
   [metal-arm-sdk README](https://github.com/makermods-robotics/metal-arm-sdk).
 - **For cameras**, GStreamer with its Python bindings, which only the system's package manager installs. On Ubuntu
   and JetPack:
 
   ```bash
-  sudo apt install python3-gi gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
+  sudo apt install python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
   ```
 
   A Jetson with a hardware H.264 encoder uses it; others encode in software, about 40% of a core per camera. Without
   the packages `mm host setup` says so and sets the robot up without cameras.
 
-### Install and start
+### Install
 
 ```bash
 uv tool install "makermods-station[robot] @ git+https://github.com/makermods-robotics/makermods-station" \
   --with-executables-from metal-arm
+```
+
+This also installs `metal-arm`, the arm SDK's own command.
+
+### Describe the arms
+
+The SDK's rig file says which CAN adapter is which arm. Make it once, with the arms powered and plugged in:
+
+```bash
+metal-arm ports                  # the adapters that are plugged in
+metal-arm rig init --detect      # writes the rig file with one arm per adapter
+metal-arm rig show
+```
+
+`metal-arm identify --assign` then names the arms `left` and `right` by wiggling each gripper in front of the
+cameras, and `metal-arm rig set-arm <name> --port gs_usb:<serial>` names one by hand.
+
+### Start the service
+
+```bash
 mm host setup
 ```
 
@@ -51,11 +61,13 @@ mm host setup
 Every answer can also be given on the command line, which is how to set up a robot from a script:
 
 ```bash
-mm host setup --arm left:right --arm right:left --camera top=1-3.2 --camera right_wrist=3-2 --camera left_wrist=3-4 --yes
+mm host setup --arm left:left --arm right:right --camera top=1-2.3 --camera left_wrist=1-2.1 --yes
 ```
 
-A camera is named by its USB port (`3-2`), which stays the same while it stays plugged into that socket.
-`mm host setup --help` lists the rest: `--name`, `--address`, `--max-velocity`, `--max-acceleration`, `--view-only`.
+`--arm` takes the arm's name in the rig file and the controller that drives it. A camera is named by its USB port
+(`1-2.3`), which stays the same while it stays plugged into that socket. `--no-cameras` sets the robot up without
+any. `mm host setup --help` lists the rest: `--name`, `--address`, `--port`, `--max-velocity`,
+`--max-acceleration`, `--no-damping-lead`, `--view-only`.
 
 The service starts at every boot, with torque off. Torque comes on only when a paired operator confirms that the
 area is clear.
@@ -84,6 +96,7 @@ mm host revoke <name>     # unpair one; an arm it is driving holds where it is
 mm host park              # bring every powered arm back to rest, then torque off
 mm host stop              # free the arms for other programs; it starts again at boot
 mm host stop --disable    # ... and stays off until `mm host start`
+mm host start             # start it again, now and at every boot
 mm host logs
 mm host uninstall         # remove the service; the configuration and the pairings stay
 ```
@@ -112,12 +125,14 @@ mm check
 ```
 
 `mm robots` lists the paired robots and `mm unpair <name>` forgets one. With several robots paired, name the one you
-mean: `mm drive <name>`.
+mean: `mm drive <name>`. `mm pair --name` gives a robot another name on this computer.
 
 If the robot's address changes, the operator stays paired: `mm robots <name> --address <new address>`. It checks
 that the computer at the new address is the same robot before it saves it.
 
 ## Try it without a robot
+
+On one computer with the `robot` extra installed, as for a robot computer:
 
 ```bash
 mm host setup --sim --no-start     # two simulated arms on this computer
@@ -129,4 +144,7 @@ mm host pair                       # in another: it prints the `mm pair ...` com
 
 On the robot computer's address: 8700 (front door, TCP), 8701 and up (one per arm, TCP and UDP), 8710 (camera
 signalling, TCP) and 8711 (video, UDP). `mm host setup --port` moves them all. On the operator computer, 8730 on
-localhost serves the headset's page.
+localhost serves the headset's page (`mm drive --quest-port`).
+
+Each computer keeps its configuration and pairings under `~/.config/makermods-station`; `$MM_CONFIG_DIR` names
+another folder.

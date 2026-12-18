@@ -1,10 +1,11 @@
 """Arm worker: the one process that talks to the robot.
 
-It runs a fixed-rate loop (``station.loop_hz``). While torque is off it reads every joint each
-iteration (idle, recording, fault); while a run is active the SDK's own control loop drives the
-motors and this loop feeds it interpolated trajectory targets, applies the station's stop rules and
-writes the run log. Slow SDK calls (enable, return to rest, release, clear faults, connect) run on a
-helper thread so state keeps streaming while they work. Commands and state go over ipc.Server.
+It runs a fixed-rate loop (``station.loop_hz``). While its SDK session does not hold the arm it reads
+every joint at ``station.idle_hz`` (idle, recording, fault, recovery); while a run is active the
+SDK's own control loop drives the motors and this loop feeds it interpolated trajectory targets,
+applies the station's stop rules and writes the run log. Slow SDK calls (enable, return to rest,
+release, clear faults, connect) run on a helper thread so state keeps streaming while they work.
+Commands and state go over ipc.Server.
 
 States: offline (no connection to the robot; retried read-only), idle (every motor reports torque
 off), recording (torque off, sampling a hand-guided motion), running (phases enabling, approach,
@@ -52,7 +53,7 @@ FRESH_S = 0.5            # readings older than this do not count (start checks, 
 FEEDBACK_LOST_S = 0.5    # torque off: a motor silent this long takes the station offline (then reconnects)
 RECORD_GAP_S = 0.25      # a recording is aborted when a joint's reading gets this old
 TEMP_STALE_S = 0.5       # running: no fresh temperature from a joint for this long stops the run
-APPROACH_EXTRA_S = 3.0   # time allowed beyond distance / approach speed
+APPROACH_EXTRA_S = 3.0   # time allowed beyond 1.5 × distance / approach speed
 SHUTDOWN_NOTE_S = 15.0   # how often a shutdown waiting on a holding arm says so
 REQUESTS_KEPT = 200      # outcomes of commands sent with a request_id
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -93,7 +94,7 @@ class _Op:
 class EnableGate(threading.Event):
     """The ``cancel`` event handed to the robot's enable(), which checks it before every enable
     frame. It also counts as set once ``check()`` gives a reason (the request deadline, the API
-    lease, the arm off its rest pose), so those hold at the moment torque comes on."""
+    heartbeat, the arm off its rest pose), so those hold at the moment torque comes on."""
 
     def __init__(self):
         super().__init__()
@@ -577,7 +578,7 @@ class Worker:
         ticks = self.robot.ticks
         gap = self.robot.tick_gap_max()
         torque = self.owned
-        whole_window = torque and self._torque_at_window_start   # torque on for the whole window
+        whole_window = torque and self._torque_at_window_start
         self._torque_at_window_start = torque
         if torque:
             self.loop_hz = (ticks - self._ticks0) / dt
@@ -866,7 +867,7 @@ class Worker:
         except OSError as e:
             raise CommandFailed(507, f"cannot write the run log: {e}") from None
         deadline = self._deadline
-        if deadline is not None and time.monotonic() > deadline:   # the checks above took too long
+        if deadline is not None and time.monotonic() > deadline:
             try:
                 runlog.close("the start request expired during the start checks", "not started", s, 0, 0)
             except Exception:
@@ -1143,8 +1144,9 @@ def serve(cfg: config_mod.StationConfig, robot: Optional[Robot] = None,
           stop: Optional[threading.Event] = None, instance: Optional[str] = None) -> int:
     """Run the worker until SIGTERM/SIGINT (or, for tests, until ``stop`` is set; then also when
     the shutdown would wait for an operator). ``instance`` (default: random) is this worker's
-    identity; it goes, with the socket path and the robot backend, into the identity file the API
-    reads, and an IPC client must present it (and the same backend) before anything else."""
+    identity; it goes, with the socket path and the robot type, profile and backend, into the
+    identity file the API reads, and an IPC client must present it (and the same robot fields)
+    before anything else."""
     cfg.ensure_dirs()
     instance = secrets.token_hex(16) if instance is None else instance
     if not (isinstance(instance, str) and instance):

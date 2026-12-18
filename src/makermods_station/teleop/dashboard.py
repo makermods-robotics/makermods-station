@@ -1,7 +1,7 @@
 """`mm teleop dashboard`: the cameras, the arms' live readings and, with leader arms, the controls, on one page.
 
 Served on this computer only. It adds the tokens to the requests it passes on, so the page needs none; the video
-itself goes straight from the site to the browser.
+itself goes straight from the robot computer to the browser.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ CAMERA_PATHS = {("GET", "/api/clock"), ("GET", "/api/state"), ("POST", "/api/off
 
 
 class ArmFeed:
-    """The newest reading of the site host, polled so an operator session is never taken. An arm with a leader takes
+    """The newest reading of the arm's host, polled so an operator session is never taken. An arm with a leader takes
     its joints and torque from the operator's UDP stream instead (see ``joined``)."""
 
     def __init__(self, client: StationClient, joints: bool = True):

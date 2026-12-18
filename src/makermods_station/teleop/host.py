@@ -1,4 +1,4 @@
-"""mm-teleop-host: the site process that owns one arm's CAN adapter.
+"""mm-teleop-host: the robot computer's process that owns one arm's CAN adapter.
 
 Streams encoders at up to 100 Hz and follows one authenticated operator. Without --allow-motion it can
 never turn torque on. Torque comes on only near rest and after the operator confirms the area is clear;

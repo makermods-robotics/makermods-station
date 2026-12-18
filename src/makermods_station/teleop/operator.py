@@ -182,7 +182,7 @@ class Operator:
 
     def _step_hand(self, r: Optional[HandReading], sampled: float, echo: int) -> None:
         """The deadman and the source's clutch together make a press. A new clutch press, a change of mode or a
-        deadman that comes back is a new press, which the site anchors at the arm's measured pose; the hand's
+        deadman that comes back is a new press, which the host anchors at the arm's measured pose; the hand's
         origin is taken at the same moment, so the arm never jumps to make up for motion made while it held."""
         engaged = self.deadman()      # before neutral is looked at: control that starts asks for a new one first
         if r is None:
@@ -204,7 +204,7 @@ class Operator:
             self.clutch.begin(r)
             self.press_key = key
         self._pressed, self.idle = pressed, not pressed
-        # Sent also before the first press: the site answers only an operator it hears.
+        # Sent also before the first press: the host answers only an operator it hears.
         if self.press_key is None:
             self.press_key = ("pose", 0)
         if r is not None:
@@ -213,7 +213,7 @@ class Operator:
         self.source.feedback(self.latest, pressed)
 
     def _ready(self) -> Optional[tuple[float, ...]]:
-        """The site's ready pose, its unset joints (the gripper) where the arm is."""
+        """The host's ready pose, its unset joints (the gripper) where the arm is."""
         ready, s = self.info.get("ready"), self.latest
         if not ready or s is None:
             return None

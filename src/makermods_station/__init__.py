@@ -1,3 +1,3 @@
-"""makermods-station: a station daemon for a robot arm (state, cameras, trajectory runs, recordings)."""
+"""makermods-station: remote teleoperation and a station daemon for MakerMods robot arms."""
 
 __version__ = "0.2.0"

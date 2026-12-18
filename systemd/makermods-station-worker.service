@@ -11,7 +11,7 @@ WorkingDirectory=%h/makermods-station
 ExecStart=%h/makermods-station/.venv/bin/mm-worker --config %h/makermods-station/station.yaml
 # SIGTERM brings a running arm to rest and turns torque off only there; a holding arm waits for an
 # operator. Nothing kills the worker: no stop timeout, no SIGKILL, no automatic restart (a crashed
-# worker stays down until someone starts it). Forced kill: see the README.
+# worker stays down until someone starts it). Forced kill: see docs/station.md.
 KillSignal=SIGTERM
 KillMode=process
 SendSIGKILL=no

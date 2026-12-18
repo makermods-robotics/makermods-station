@@ -1,11 +1,13 @@
 # Safety
 
+This page covers remote teleoperation. The station daemon's safety notes are in [its own page](station.md#safety).
+
 **The arms have no brakes.** When torque goes off, an arm falls from wherever it is. Everything below follows from
 that.
 
 ## Before torque comes on
 
-- Someone is at the arms, with a hand on the switch that cuts the motors' power.
+- Someone is at the arms, with a hand on the e-stop: the switch that cuts the motors' power.
 - Nobody is within reach of an arm, and nothing they could hit is in the way. Two arms can reach each other.
 - The arms are folded at rest. Torque is refused otherwise, and for 10 s after anyone moved an arm by hand.
 

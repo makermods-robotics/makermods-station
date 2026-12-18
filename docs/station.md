@@ -3,20 +3,22 @@
 A daemon for one Maker Arm or Maker Arm Pro on a Linux computer, through
 [`maker-arm-sdk`](https://github.com/makermods-robotics/maker-arm-sdk). It reads every motor (position, velocity,
 torque, temperature, faults), streams joint state and camera video, runs trajectories in a loop to stress-test the
-motors, and records new trajectories by moving the arm by hand. Everything goes through one HTTP/WebSocket API; the
-`mm` CLI and the Python `StationClient` are clients of it. Other arms plug in behind `makermods_station.robots.Robot`.
+motors, and records new trajectories by moving the arm by hand. Everything goes through one HTTP and WebSocket API;
+the `mm` CLI and the Python `StationClient` are clients of it. Other arms plug in behind
+`makermods_station.robots.Robot`.
 
-It is separate from [remote teleoperation](../README.md): the two do not share a process or an arm.
+It is separate from [remote teleoperation](../README.md): the two do not share a process or an arm. Both use port
+8700 by default, so on a computer that runs both, give the station another `station.port`.
 
 ## How it works
 
 Two processes, run as two systemd user services:
 
-- **Arm worker** (`mm-worker`) — the only process that talks to the CAN adapter. Torque off, it reads all
+- **Arm worker** (`mm-worker`): the only process that talks to the CAN adapter. Torque off, it reads all
   joints with the SDK's `Arm.refresh()`. During a run the SDK's 200 Hz control loop drives the
   motors while the worker feeds interpolated trajectory targets, applies the stop rules and
   writes the run log. It counts the control loop's ticks and reports the measured rate.
-- **API server** (`mm-api`, FastAPI/uvicorn, `nice +5`) — REST, the WebSocket stream, cameras. It
+- **API server** (`mm-api`, FastAPI/uvicorn, `nice +5`): REST, the WebSocket stream, cameras. It
   talks to the worker over a Unix socket, so web or camera load cannot stall the control loop. It
   binds its HTTP port before it connects to the worker, then sends the worker a heartbeat every
   0.5 s. A run stops (returning to rest) when no heartbeat has arrived for `station.api_grace_s`
@@ -49,7 +51,8 @@ frames instead of falling behind.
 reported reset (disabled) mode (the Maker Arm Pro motors report their mode); run, calibration or any other mode
 bits, an acknowledged disable, or the SDK's state alone never make it off. Old firmware reports no
 mode: with `robot.allow_unreported_torque` such a motor (reset-mode bits, no parameter support)
-counts as off only after this session saw it acknowledge a torque-off (never just after connecting). A motor that still reports torque on, or stops answering, after a stop or release puts the
+counts as off only after this session saw it acknowledge a torque-off (never just after connecting).
+A motor that still reports torque on, or stops answering, after a stop or release puts the
 station in `recovery`, and so does any internal error that leaves the arm possibly holding. From
 `recovery`, `mm stop` retries the return to rest (when this worker's session holds the arm) and
 `mm release --yes` turns torque off where the arm is; neither happens on its own.
@@ -70,13 +73,16 @@ heartbeat, and once more on the pose the SDK recorded when torque came on.
 A run stops by itself when its loops are done, when any joint reaches `limits.max_temp_c` (at most
 70 °C; the gripper stops at the SDK's 55 °C) or has no fresh temperature, on any SDK fault, when the
 SDK control loop stops ticking or has paused for more than 100 ms between iterations (even a pause
-that has ended: it is latched and checked before every waypoint), when the API goes silent, when the run log cannot be written, or
-when a joint stalls (commanded away from where it is, not moving, pushing, for 0.5 s; also during
-the approach). It then returns to rest as above. A waypoint is refused, and the run stops, when the
-control loop has paused since the last one; that check and the submission are atomic. Every run writes `runs/<id>.csv`
-(~50 Hz: per joint q, cmd, dq, tau, temp, fault; the stop reason on the last row; it stops growing at
-`station.run_log_max_mb` or when free disk falls below half of `station.min_free_mb`) and
-`runs/<id>.json` (summary, peaks, loop rate). No run starts with less than `station.min_free_mb` free.
+that has ended: it is latched and checked before every waypoint), when the API goes silent, when the
+run log cannot be written, or when a joint stalls (commanded away from where it is, not moving,
+pushing, for 0.5 s; also during the approach). It then returns to rest as above. A waypoint is
+refused, and the run stops, when the control loop has paused since the last one; that check and the
+submission are atomic.
+
+Every run writes `runs/<id>.csv` (~50 Hz: per joint q, cmd, dq, tau, temp, fault; the stop reason on
+the last row; it stops growing at `station.run_log_max_mb` or when free disk falls below half of
+`station.min_free_mb`) and `runs/<id>.json` (summary, peaks, loop rate). No run starts with less
+than `station.min_free_mb` free.
 
 A recording ends and is saved at `station.max_recording_s`; it is discarded if any joint's reading
 is missing for 0.25 s (power loss), or if the station took no usable sample for 0.25 s (a pause, or
@@ -135,25 +141,25 @@ stops the worker and waits for it; it never kills it). It refuses a hardware con
 ## CLI
 
 The CLI needs only this package, not the SDK: on any computer,
-`pip install git+https://github.com/makermods-robotics/makermods-station` (or `pip install -e .` in
-a checkout). Point it at the station
-with `--host` or `MM_HOST` (`host`, `host:port` or a URL; port 8700 by default). `MM_TOKEN` or
-`--token` when the station has a token. Every command takes `--json`.
+`uv tool install git+https://github.com/makermods-robotics/makermods-station` (or `pip install -e .` in a
+checkout). Point it at the station with `--host` or `MM_HOST` (`host`, `host:port` or a URL; port 8700 by
+default), and give `MM_TOKEN` or `--token` when the station has a token. Every command takes `--json`.
 
 ```bash
-export MM_HOST=makermods-desktop.local        # or the tailnet name
+export MM_HOST=<station's name or address>
 mm status                                     # state, loop rate, run, last run, faults
-mm watch                                      # live per-motor table
-mm stream --rate 30                           # JSON lines: joints, telemetry, status
+mm watch                                      # live per-motor table (--rate)
+mm stream --rate 30                           # JSON lines: joints, telemetry, status (--joints-only)
 mm cameras
 mm snapshot wrist -o wrist.jpg
 mm run                                        # built-in default trajectory, until stopped
 mm run default --loops 5 --speed 0.5 --wait   # follow it; Ctrl-C stops it
 mm stop                                       # return to rest, then torque off
-mm record start wave                          # torque is OFF: hold the arm
+mm record start wave                          # torque is OFF: hold the arm (--overwrite replaces a saved one)
 mm record stop
-mm traj ls | mm traj show wave | mm traj rm wave
-mm runs ls | mm runs show ID | mm runs pull ID -o run.csv
+mm traj ls                                    # also: mm traj show wave, mm traj rm wave
+mm runs ls                                    # the last 20 (--limit); also: mm runs show ID
+mm runs pull ID -o run.csv
 mm faults clear                               # torque must be off
 mm release --yes                              # recovery: torque off where the arm is (it DROPS)
 mm connect                                    # retry an offline robot now (--clear-faults clears motor faults)
@@ -164,7 +170,7 @@ mm connect                                    # retry an offline robot now (--cl
 ```python
 from makermods_station.client import StationClient
 
-st = StationClient("makermods-desktop.local")
+st = StationClient("<station's name or address>")
 print(st.status()["state"])
 st.run("default", loops=3, speed=0.5)
 for msg in st.stream(rate=30):                # joints at 30 Hz, telemetry at 1 Hz, status on change
@@ -172,8 +178,9 @@ for msg in st.stream(rate=30):                # joints at 30 Hz, telemetry at 1 
         print(msg["q"])
 ```
 
-Also `.state() .stop() .record_start(name) .record_stop() .trajectories() .runs() .run_csv(id)
-.cameras() .snapshot(cam) .urdf() .clear_faults() .release() .request_outcome(id) .ticket()`.
+Also `.state() .stop() .release() .connect() .clear_faults() .record_start(name) .record_stop()
+.trajectories() .trajectory(name) .delete_trajectory(name) .runs() .run_summary(id) .run_csv(id)
+.cameras() .snapshot(cam) .urdf() .request_outcome(id) .ticket()`.
 Errors raise `StationError` (`.status` is the HTTP code; 0 when the station is unreachable). When
 `run()` loses its reply, the error carries `.request_id`, and `request_outcome(request_id)` says
 whether the run started.
@@ -196,7 +203,8 @@ fit the present state gets **409** with the reason in `detail`; bad parameters g
 | POST | `/v1/faults/clear` | torque off only |
 | POST | `/v1/connect` | `{"clear_faults": false}`: connect now (offline only; read-only) |
 | POST | `/v1/tickets` | a 60 s `?ticket=` for the stream, MJPEG and snapshot URLs |
-| GET, DELETE | `/v1/trajectories`, `/v1/trajectories/{name}` | `default` is built in |
+| GET | `/v1/trajectories`, `/v1/trajectories/{name}` | the list, and one trajectory; `default` is built in |
+| DELETE | `/v1/trajectories/{name}` | removes a recorded trajectory |
 | GET | `/v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}.csv` | summaries and logs |
 | GET | `/v1/robot/urdf`, `/v1/robot/meshes/{file}` | the model; mesh paths in the URDF are relative (`meshes/...`) |
 | GET | `/v1/cameras` | configured cameras, whether streaming, measured fps and bit rate |
@@ -221,8 +229,8 @@ trajectory does not name hold their pose from the start of the run. A run enable
 pose, moves to the first waypoint at `approach_speed_deg_s`, then plays at the recorded timing ×
 `speed`. A trajectory loops without a transition only when its end is within 1° of its start and
 every command step that can straddle the wrap (one worker loop period, `station.loop_hz`, at any
-playback speed) is under the speed limit; otherwise the arm moves back to the
-first waypoint between loops. Runs are refused, before torque comes on, when a joint is named twice
+playback speed) is under the speed limit; otherwise the arm moves back to the first waypoint
+between loops. Runs are refused, before torque comes on, when a joint is named twice
 or is not on the robot, would leave its limits by more than 10° (samples just past a limit, such as
 the rest pose, are clipped to it), or would move faster than `max_joint_speed_deg_s` at the requested
 speed between any two samples. Playback interpolates the clipped samples, so what is checked is

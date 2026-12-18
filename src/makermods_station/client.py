@@ -126,7 +126,7 @@ class StationClient:
         return self._post("/v1/stop")
 
     def release(self) -> dict:
-        """Torque off where the arm is, after a return to rest that could not be verified. It drops."""
+        """Torque off where the arm is, in recovery only. It drops."""
         return self._post("/v1/release", {"confirm": True})
 
     def connect(self, clear_faults: bool = False) -> dict:

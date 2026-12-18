@@ -430,7 +430,7 @@ def test_motors_holding_at_connect_is_recovery(cfg, store):
         d.close()
 
 
-# ── round 2: recovery, start checks, torque evidence, latched pauses ──
+# ── recovery, start checks, torque evidence, latched pauses ──
 from maker_arm import testing as sdk_testing  # noqa: E402
 from maker_arm._sim_motor import feedback_bytes  # noqa: E402
 from maker_arm.config import ArmConfig, profile_path  # noqa: E402
@@ -672,7 +672,7 @@ def test_recovery_survives_silence_and_reconnect(cfg, store):
         d.close()
 
 
-# ── round 3: torque off only verified at the folded rest; enable gate; evidence ──
+# ── torque off only verified at the folded rest; enable gate; evidence ──
 def test_arm_lifted_during_the_watchdog_reads_is_never_enabled(driver):
     """The preflight saw rest; the arm is raised by hand while the watchdogs are read. The fresh
     reading before the enable refuses it."""

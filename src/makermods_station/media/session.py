@@ -1,7 +1,7 @@
 """One WebRTC viewer: ICE-lite and DTLS-SRTP on a single UDP socket bound to one address.
 
-GStreamer's webrtcbin needs libnice's elements, which the site machine lacks, and libnice would also
-gather candidates on every interface. This uses the same RTP and DTLS elements without either.
+GStreamer's webrtcbin needs libnice's elements, which a robot computer may not have installed, and libnice
+would also gather candidates on every interface. This uses the same RTP and DTLS elements without either.
 """
 
 from __future__ import annotations

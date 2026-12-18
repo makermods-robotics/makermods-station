@@ -108,7 +108,7 @@ class StationConfig:
 
     @property
     def identity_path(self) -> Path:
-        """Written by the running worker: its socket, instance id and robot backend, for the API."""
+        """Written by the running worker: its socket, instance id and robot type, profile and backend, for the API."""
         return self.run_dir / f"worker-{self.port}.json"
 
     @property

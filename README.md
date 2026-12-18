@@ -28,8 +28,9 @@ operator needs one command.
 ```bash
 uv tool install "makermods-station[robot] @ git+https://github.com/makermods-robotics/makermods-station" \
   --with-executables-from metal-arm
-mm host setup     # asks which controller drives each arm and what each camera is called, then starts the service
-mm host pair      # prints a one-time code
+metal-arm rig init --detect    # writes the rig file: which CAN adapter is which arm
+mm host setup                  # asks which controller drives each arm and what each camera is called, then starts
+mm host pair                   # prints a one-time code
 ```
 
 ### Operator computer, once
@@ -55,7 +56,7 @@ It asks you to confirm that the area around the arms is clear, turns torque on, 
 | Hold **grip** | the arm follows that hand; let go and it holds |
 | **Trigger** | closes the gripper |
 | Hold **A** or **X** | the arm moves to its ready pose |
-| **B** or **Y** | ends control of every arm; `mm drive` then offers to park them |
+| **B** or **Y** | ends control of every arm; `mm drive` then offers to park the arms that have torque on |
 
 Both computers need [Tailscale](https://tailscale.com) (or another private network) and
 [uv](https://docs.astral.sh/uv/). The steps that depend on the computer, such as USB permission for the arm adapters
@@ -67,14 +68,15 @@ and Developer Mode on the headset, are in [docs/setup.md](docs/setup.md).
 |---|---|
 | [Setup](docs/setup.md) | both computers from scratch, pairing, looking after the service |
 | [Driving](docs/driving.md) | `mm check`, `mm drive`, what the headset shows, ending a session |
-| [Safety](docs/safety.md) | read this before torque comes on: the arms have no brakes |
+| [Safety](docs/safety.md) | read this before torque comes on in teleoperation: the arms have no brakes |
 | [Troubleshooting](docs/troubleshooting.md) | jerky motion, a headset that is not found, an arm that will not power |
-| [Reference](docs/reference.md) | how control behaves, the programs and their APIs, leader arms |
-| [Station daemon](docs/station.md) | the Maker Arm daemon, its CLI, Python client and API |
+| [Reference](docs/reference.md) | the programs and their APIs, how control behaves, leader arms |
+| [Station daemon](docs/station.md) | the Maker Arm daemon, its CLI, Python client, API and safety notes |
 
 ## Development
 
 ```bash
+git clone https://github.com/makermods-robotics/maker-arm-sdk      # the daemon's arm SDK, installed from a checkout
 git clone https://github.com/makermods-robotics/makermods-station && cd makermods-station
 python3 -m venv .venv && .venv/bin/pip install -e ../maker-arm-sdk -e '.[robot,daemon,vr,dev]'
 .venv/bin/python -m pytest -q        # simulated motors and a synthetic camera; no hardware

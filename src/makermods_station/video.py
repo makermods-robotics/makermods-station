@@ -2,7 +2,7 @@
 watches and hands every watcher the newest frame.
 
 A ``VideoSource`` yields complete JPEG frames as the camera encoded them. The HTTP layer streams
-them as multipart MJPEG; another transport (WebRTC, LiveKit) can subscribe to the same hub.
+them as multipart MJPEG.
 """
 
 from __future__ import annotations

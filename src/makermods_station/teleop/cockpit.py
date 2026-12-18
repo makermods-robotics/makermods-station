@@ -3,12 +3,12 @@
 ``start`` engages every arm and ``stop`` holds every arm. Control also stops by itself, for all arms, when the page
 that started it goes quiet, when a leader fails or when an arm faults; starting again is then a new press.
 
-A stall shorter than ``RIDE_S`` is left to the site: its arm holds after 0.25 s without a command and moves again
+A stall shorter than ``RIDE_S`` is left to the host: its arm holds after 0.25 s without a command and moves again
 by itself when commands return, through a slow sync if the leader has moved far. Operator Wi-Fi and satellite links
-stall like this many times an hour, and pausing both arms for each one cost more than the stall itself.
+stall like this many times an hour, and pausing both arms for each one costs more than the stall itself.
 
 A longer stall, or an arm that will not follow again by itself, pauses: every arm holds, and once all links have been
-steady for ``STEADY_S`` and every site has acknowledged the release, each arm is engaged again, which the site begins
+steady for ``STEADY_S`` and every host has acknowledged the release, each arm is engaged again, which the host begins
 with a slow sync to its leader. Control ends when ``MAX_OUTAGE_S`` after a pause the arms have still not all moved
 together again.
 """
@@ -31,9 +31,9 @@ PAGE_SILENT_S = 1.5
 ENGAGE_GRACE_S = 1.0       # after a start or a resume an arm may take this long to show as moving
 RECONNECT_S = 2.0
 STALE_S = 0.3              # no packet from an arm for this long: its link is not steady
-RIDE_S = 1.0               # the site resumes by itself after a shorter stall than this (Limits.auto_resume_s)
+RIDE_S = 1.0               # the host resumes by itself after a shorter stall than this (Limits.auto_resume_s)
 REFUSED_S = 0.2            # an arm that hears commands again and still holds for this long needs a release
-HEARD_S = 0.2              # the site's newest accepted command is fresher than this: commands are arriving
+HEARD_S = 0.2              # the host's newest accepted command is fresher than this: commands are arriving
 LEADER_SILENT_S = 0.5      # no complete leader reading for this long: the leader has failed
 STEADY_S = 0.5
 ROUND_TRIP_S = 0.35        # a press made on a slower link than this would be refused (Limits.max_echo_age_s)
@@ -51,7 +51,7 @@ class ArmSpec:
 
 
 class WatchedSource:
-    """Reports a failing leader at once: Operator.run() first spends half a second telling the site to hold."""
+    """Reports a failing leader at once: Operator.run() first spends half a second telling the host to hold."""
 
     def __init__(self, source, failed: Callable[[str], None]):
         self.source, self.failed = source, failed
@@ -205,7 +205,7 @@ class Cockpit:
             # A delayed start must never undo the stop pressed after it.
             if not page or not self._fresh(page, number) or self.engaged:
                 return
-            # While torque comes on a site already reports an arm that holds, and is not ready for a press yet.
+            # While torque comes on a host already reports an arm that holds, and is not ready for a press yet.
             if self.busy.locked():
                 return
             faulted = [d for d in self.drivers if d.phase == "fault"]
@@ -332,7 +332,7 @@ class Cockpit:
         paused_at = self.paused_at
         if paused_at is None:
             return
-        # Telemetry alone shows only the way back. Each site must also have accepted a release sent since the pause,
+        # Telemetry alone shows only the way back. Each host must also have accepted a release sent since the pause,
         # must still be accepting commands, and must be near enough in time to accept a press.
         if any(d.silent_s() > STALE_S or d.phase != "held" or not d.hears_commands() or d.round_trip_s() > ROUND_TRIP_S
                or not d.acknowledged(self.sent_at_pause.get(d.spec.name, 0)) for d in self.drivers):

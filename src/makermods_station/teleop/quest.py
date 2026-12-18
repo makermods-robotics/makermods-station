@@ -2,9 +2,9 @@
 
 The page and its WebSocket share one port on this computer. Over USB, ``adb reverse`` makes it
 ``http://localhost:<port>``, which the browser treats as a secure context; over Wi-Fi the page needs HTTPS with a
-certificate made on this computer (``--quest-cert``). Nothing is installed on the headset.
+certificate made on this computer (``--quest-wifi``). Nothing is installed on the headset.
 
-The page shows the site's cameras when ``--cameras`` names their sender: it connects to the sender itself, and only
+The page shows the robot's cameras when ``--cameras`` names their sender: it connects to the sender itself, and only
 the offer and answer pass through here, since an HTTPS page may not call the sender's HTTP address.
 
 Over USB frames travel on the WebSocket, through the cable. Over Wi-Fi they take the direct path of ``rtc.py`` when the
@@ -60,7 +60,7 @@ REPLACED = 4001            # close code for a page whose link another page took:
 
 
 class CameraSender:
-    """The signalling of the site's camera sender (``makermods_station.media``)."""
+    """The signalling of the robot computer's camera sender (``makermods_station.media``)."""
 
     def __init__(self, url: str, token: str, open_url=urllib.request.urlopen):
         self.url, self.token, self.open_url = url.rstrip("/"), token, open_url
@@ -456,14 +456,14 @@ class Quest3sSource:
         return p, q
 
     def attach(self, info: dict) -> None:
-        """The session's answer: it carries the arm's layout when the site can be drawn."""
+        """The session's answer: it carries the arm's layout when the arm can be drawn."""
         self._skeleton = info.get("skeleton")
         if self._skeleton is None:
-            log.warning("the site sent no arm layout, so the headset cannot draw the arm: "
-                        "is its mm-teleop-host older than this computer's?")
+            log.warning("the arm's host sent no layout, so the headset cannot draw the arm: its log says why "
+                        "the solver did not load")
 
     def feedback(self, state: Optional[State], pressed: bool) -> None:
-        """Buzz the controller while the site holds the target back, and send the page the arm as it stands."""
+        """Buzz the controller while the host holds the target back, and send the page the arm as it stands."""
         if state is None:
             return
         now = self.link.clock()
@@ -472,7 +472,7 @@ class Quest3sSource:
             self._pulsed = now
             self.link.send("pulse", {"hand": self.hand, "strength": 0.5, "ms": 40})
         if self._skeleton is None or now - self._drawn < DRAW_EVERY_S or state.seq == self._state_seq:
-            return      # a state drawn before must not look like news from the site
+            return      # a state drawn before must not look like news from the host
         if max(state.age_ms) > OLD_ENCODERS_S * 1e3:
             return
         self._drawn, self._state_seq = now, state.seq
@@ -595,7 +595,7 @@ def make_certificate(cert: Path, key: Path, address: str) -> None:
     """A self-signed certificate for the page over Wi-Fi, made with openssl. Keep it out of every repository."""
     openssl = shutil.which("openssl")
     if openssl is None:
-        raise RuntimeError("openssl is needed to make a certificate; or pass one with --quest-cert and --quest-key")
+        raise RuntimeError("openssl is needed to make the certificate for the headset page over Wi-Fi")
     cert.parent.mkdir(parents=True, exist_ok=True)
     kind = "IP" if address.replace(".", "").isdigit() else "DNS"
     subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825", "-keyout", str(key),
