@@ -3,6 +3,7 @@ arm behind mm-teleop-host."""
 
 import asyncio
 import json
+from types import SimpleNamespace
 import math
 import threading
 import time
@@ -1047,6 +1048,39 @@ def test_over_usb_the_frames_stay_on_the_cable(monkeypatch):
         assert link.direct is None
     finally:
         link.close()
+
+
+def test_the_page_opens_in_the_headset_only_when_asked_and_the_address_is_printed_otherwise(monkeypatch, capsys):
+    opened = []
+    monkeypatch.setattr(quest_mod, "reverse_over_usb", lambda port: True)
+    monkeypatch.setattr(quest_mod, "saved_token", lambda: "t")
+    monkeypatch.setattr(quest_mod, "open_in_headset", lambda url: opened.append(url) or len(opened) == 1)
+    for open_page, said in ((False, "Open in the headset's browser: http://localhost:"), (True, "is open in the headset"),
+                            (True, "Open in the headset's browser: http://localhost:")):
+        monkeypatch.setattr(quest_mod, "_links", {})
+        link = quest_mod.shared_link("127.0.0.1", 0, open_page=open_page)
+        link.close()
+        assert said in capsys.readouterr().out
+    assert len(opened) == 2 and opened[0].startswith("http://localhost:") and opened[0].endswith("/#token=t")
+
+
+def test_the_cameras_take_a_token_given_directly_or_in_a_file(monkeypatch, tmp_path):
+    made = []
+    monkeypatch.setattr(quest_mod, "shared_link", lambda bind, port, cameras=None, open_page=False: made.append(cameras))
+    (tmp_path / "token").write_text("from-a-file\n")
+    for given in ({"camera_token": "paired"}, {"camera_token_file": str(tmp_path / "token")}, {}):
+        quest_mod.link_for(SimpleNamespace(action="drive", cameras="http://192.0.2.1:8700/cameras", **given))
+    assert [(c.url, c.token) if c else None for c in made] == [
+        ("http://192.0.2.1:8700/cameras", "paired"), ("http://192.0.2.1:8700/cameras", "from-a-file"), None]
+
+
+def test_a_camera_token_file_is_read_only_when_the_cameras_are_shown(monkeypatch, tmp_path):
+    made = []
+    monkeypatch.setattr(quest_mod, "shared_link", lambda bind, port, cameras=None, open_page=False: made.append(cameras))
+    missing = str(tmp_path / "no-such-file")
+    quest_mod.link_for(SimpleNamespace(action="drive", cameras=None, camera_token_file=missing))
+    quest_mod.link_for(SimpleNamespace(action="dashboard", cameras="http://192.0.2.1:8700", camera_token_file=missing))
+    assert made == [None, None]
 
 
 def test_a_stop_pressed_in_an_earlier_session_does_not_end_a_new_one():

@@ -8,6 +8,8 @@ import struct
 import threading
 from pathlib import Path
 
+from .options import USB_PATH
+
 log = logging.getLogger(__name__)
 
 SYSFS_VIDEO = Path("/sys/class/video4linux")
@@ -32,6 +34,37 @@ def capture_node(usb_path: str, sysfs: Path = SYSFS_VIDEO) -> str | None:
         if interface.partition(":")[0] == usb_path and index == "0":
             return f"/dev/{entry.name}"
     return None
+
+
+def usb_cameras(sysfs: Path = SYSFS_VIDEO) -> list[tuple[str, str]]:
+    """Every USB camera plugged in: its USB port and the name it reports."""
+    found = []
+    try:
+        entries = sorted(sysfs.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            interface = (entry / "device").resolve(strict=True).name
+            if (entry / "index").read_text().strip() != "0":
+                continue
+            name = (entry / "name").read_text().strip()
+        except OSError:
+            continue
+        usb_path = interface.partition(":")[0]
+        if USB_PATH.match(usb_path):
+            found.append((usb_path, name.partition(": ")[0]))
+    return found
+
+
+def usb_port_of(node: str, sysfs: Path = SYSFS_VIDEO) -> str | None:
+    """The USB port of the camera behind a /dev node or a link to one, such as those in /dev/v4l/by-path."""
+    try:
+        interface = (sysfs / Path(node).resolve(strict=True).name / "device").resolve(strict=True).name
+    except OSError:
+        return None
+    usb_path = interface.partition(":")[0]
+    return usb_path if USB_PATH.match(usb_path) else None
 
 
 def read_control(node: str, control: int) -> int:

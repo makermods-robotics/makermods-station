@@ -6,7 +6,8 @@ import pytest
 from makermods_station.media import rtcp, stun
 from makermods_station.media.auth import is_authorized, load_token
 from makermods_station.media.bitrate import (RTX_SHARE, BitrateController, SendBudget, per_camera_limit, wire_bits)
-from makermods_station.media.devices import EXPOSURE_DYNAMIC_FRAMERATE, ExposureGuard, capture_node
+from makermods_station.media.devices import (EXPOSURE_DYNAMIC_FRAMERATE, ExposureGuard, capture_node, usb_cameras,
+                                              usb_port_of)
 from makermods_station.media.options import bind_address, camera_spec, parse_args
 from makermods_station.media.sdp import OfferError, Track, Transport, build_answer, parse_offer
 
@@ -37,6 +38,31 @@ def test_capture_node_ignores_absent_ports_and_prefixes(tmp_path):
     assert capture_node("1-2.2.3", sysfs) is None
     assert capture_node("1-2.2", sysfs) is None
     assert capture_node("1-2.2.3", tmp_path / "missing") is None
+
+
+def test_usb_cameras_are_listed_by_port_with_the_name_they_report(tmp_path):
+    sysfs = tmp_path / "class"
+    add_node(sysfs, "video0", "3-2:1.0", 0)
+    add_node(sysfs, "video1", "3-2:1.0", 1)
+    add_node(sysfs, "video2", "1-3.2:1.0", 0)
+    add_node(sysfs, "video9", "platform-encoder", 0)
+    for name, label in (("video0", "USB Camera: USB Camera"), ("video1", "USB Camera: USB Camera"),
+                        ("video2", "HD Webcam"), ("video9", "encoder")):
+        (sysfs / name / "name").write_text(label + "\n")
+    assert usb_cameras(sysfs) == [("3-2", "USB Camera"), ("1-3.2", "HD Webcam")]
+
+
+def test_a_link_to_a_camera_gives_its_usb_port(tmp_path):
+    sysfs = tmp_path / "class"
+    add_node(sysfs, "video4", "3-4:1.0", 0)
+    node = tmp_path / "dev" / "video4"
+    node.parent.mkdir()
+    node.touch()
+    link = tmp_path / "by-path" / "platform-usb-0:4:1.0-video-index0"
+    link.parent.mkdir()
+    link.symlink_to(node)
+    assert usb_port_of(str(link), sysfs) == "3-4"
+    assert usb_port_of(str(tmp_path / "by-path" / "unplugged"), sysfs) is None
 
 
 def test_exposure_guard_keeps_the_first_reading_and_restores_it():

@@ -1,4 +1,4 @@
-"""mm: command-line client for a makermods station (built on StationClient)."""
+"""mm: remote teleoperation (host, pair, check, drive, park) and the client of a makermods station."""
 
 from __future__ import annotations
 
@@ -305,7 +305,8 @@ def cmd_teleop(c: StationClient, a) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="mm", description="Control a makermods station: status, runs, recordings, cameras.")
+    ap = argparse.ArgumentParser(prog="mm", description="Remote teleoperation of MakerMods arms (host, pair, check, drive, park), "
+                                                        "and a station's status, runs, recordings and cameras.")
     ap.add_argument("--host", help="station host[:port] or URL (default: $MM_HOST, else localhost:8700)")
     ap.add_argument("--token", help="API token (default: $MM_TOKEN)")
     ap.add_argument("--json", action="store_true", help="machine-readable output where supported")
@@ -374,6 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quest-wifi", metavar="ADDRESS",
                    help="quest3s: serve the headset page over Wi-Fi with HTTPS at this computer's address (default: USB)")
     p.set_defaults(fn=cmd_teleop)
+    from .remote import hostcli, operatorcli
+    hostcli.add_parser(add)
+    operatorcli.add_parsers(add)
     return ap
 
 

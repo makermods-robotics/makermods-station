@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -41,6 +42,8 @@ def base_url(host: Optional[str] = None) -> str:
 
 
 class StationClient:
+    _open = staticmethod(urllib.request.urlopen)
+
     def __init__(self, host: Optional[str] = None, token: Optional[str] = None, timeout: float = 15.0):
         self.url = base_url(host)
         self.token = token if token is not None else os.environ.get("MM_TOKEN")
@@ -55,7 +58,7 @@ class StationClient:
         if self.token:
             req.add_header("Authorization", f"Bearer {self.token}")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self._open(req, timeout=self.timeout) as resp:
                 payload = resp.read()
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")
@@ -66,8 +69,8 @@ class StationClient:
             raise StationError(e.code, detail if isinstance(detail, str) else json.dumps(detail)) from None
         except urllib.error.URLError as e:
             raise StationError(0, f"cannot reach {self.url}: {e.reason}") from None
-        except OSError as e:   # timeouts, resets
-            raise StationError(0, f"cannot reach {self.url}: {e}") from None
+        except (OSError, http.client.HTTPException) as e:   # timeouts, resets, an answer cut short
+            raise StationError(0, f"cannot reach {self.url}: {e or type(e).__name__}") from None
         return payload if raw else json.loads(payload)
 
     def _get(self, path: str, raw: bool = False) -> Any:
